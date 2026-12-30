@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cs_settings.h"
+#include "cs_render.h"
 
 const int CS_SET_RATE_HZ[CS_SET_RATES] = { 30, 60, 72 };
 const int CS_SET_MSAA_N[CS_SET_MSAAS] = { 1, 2, 4, 8 };
@@ -18,6 +19,8 @@ const char *const CS_SET_RATE_TEXT[CS_SET_RATES] = {
     "30", "60", "72" };
 const char *const CS_SET_MSAA_TEXT[CS_SET_MSAAS] = { "Off", "2x MSAA", "4x MSAA", "8x MSAA" };
 const char *const CS_SET_ANISO_TEXT[CS_SET_ANISOS] = { "Off", "2x", "4x", "8x", "16x" };
+const char *const CS_SET_VOICE_TEXT[3] = { "Off", "Always on", "Push to talk" };
+const char *const CS_SET_RENDER_TEXT[CS_RENDERERS] = { "Vulkan", "Direct3D 11" };
 
 CsSettings g_cs_settings;
 
@@ -32,10 +35,12 @@ void cs_settings_defaults(CsSettings *s)
     s->msaa = 1;
     s->aniso = 1;
     s->hires = 1;
+    s->renderer = CS_RENDER_VULKAN;     /* cs_render.c: Direct3D 11 where it cannot run */
     s->mouse_aim = 0;
     s->mouse_sens = 100;
     s->mouse_invert = 0;
     s->other_pads = 1;
+    s->voice = 0;           /* the microphone stays off until the player turns it on */
 }
 
 int cs_settings_path(const char *name, char *out, unsigned n, int make_dir)
@@ -90,12 +95,20 @@ void cs_settings_load(CsSettings *s)
     s->msaa = CS_SET_MSAA_N[cs_settings_index(CS_SET_MSAA_N, CS_SET_MSAAS, get(path, "msaa", s->msaa))];
     s->aniso = CS_SET_ANISO_N[cs_settings_index(CS_SET_ANISO_N, CS_SET_ANISOS, get(path, "anisotropy", s->aniso))];
     s->hires = get(path, "hires_textures", s->hires) != 0;
+    {
+        char v[16];
+        GetPrivateProfileStringA("display", "renderer", "", v, sizeof v, path);
+        if (!_stricmp(v, "vulkan")) s->renderer = CS_RENDER_VULKAN;
+        else if (!_stricmp(v, "d3d11")) s->renderer = CS_RENDER_D3D11;
+    }
     s->mouse_aim = GetPrivateProfileIntA("input", "mouse_aim", s->mouse_aim, path) != 0;
     s->mouse_sens = CS_SET_SENS_PCT[cs_settings_index(CS_SET_SENS_PCT, CS_SET_SENSES,
                                     (int)GetPrivateProfileIntA("input", "mouse_sensitivity", s->mouse_sens, path))];
     s->mouse_invert = GetPrivateProfileIntA("input", "mouse_invert", s->mouse_invert, path) != 0;
     s->other_pads = GetPrivateProfileIntA("input", "other_controllers", s->other_pads, path);
-    if (s->other_pads < 0 || s->other_pads > 2) s->other_pads = 1;
+    if (s->other_pads < 1 || s->other_pads > 2) s->other_pads = 1;     /* 0: "Xbox only" of 1.0.7 and before */
+    s->voice = GetPrivateProfileIntA("input", "voice_chat", s->voice, path);
+    if (s->voice < 0 || s->voice > 2) s->voice = 0;
 }
 
 static int put(const char *path, const char *key, int v)
@@ -153,13 +166,21 @@ int cs_settings_save(const CsSettings *s)
     ok &= put(path, "msaa", s->msaa);
     ok &= put(path, "anisotropy", s->aniso);
     ok &= put(path, "hires_textures", s->hires);
+#ifdef _WIN32
+    ok &= WritePrivateProfileStringA("display", "renderer", s->renderer == CS_RENDER_VULKAN ? "vulkan" : "d3d11", path) != 0;
+    {   /* a driver that failed gets another chance once the player has saved (cs_render.c) */
+        char mark[MAX_PATH];
+        if (cs_settings_path(CS_RENDER_MARK, mark, sizeof mark, 0)) DeleteFileA(mark);
+    }
+#endif
     {
         char v[16];
         ok &= WritePrivateProfileStringA("input", "mouse_aim", s->mouse_aim ? "1" : "0", path) != 0;
         snprintf(v, sizeof v, "%d", s->mouse_sens);
         ok &= WritePrivateProfileStringA("input", "mouse_sensitivity", v, path) != 0;
         ok &= WritePrivateProfileStringA("input", "mouse_invert", s->mouse_invert ? "1" : "0", path) != 0;
-        ok &= WritePrivateProfileStringA("input", "other_controllers", s->other_pads == 0 ? "0" : s->other_pads == 2 ? "2" : "1", path) != 0;
+        ok &= WritePrivateProfileStringA("input", "other_controllers", s->other_pads == 2 ? "2" : "1", path) != 0;
+        ok &= WritePrivateProfileStringA("input", "voice_chat", s->voice == 0 ? "0" : s->voice == 2 ? "2" : "1", path) != 0;
     }
     cs_settings_mark_seen();
     return ok;
@@ -201,15 +222,14 @@ void cs_settings_startup(void)
             SecureZeroMemory(key, sizeof key);
         }
     }
-    /* [input] other_controllers: PlayStation, Switch Pro and other controllers
-     * through SDL3 (toolkit sdl3_pads.c). 1, the default, is automatic: a pad
-     * Steam Input or DS4Windows also presents as an Xbox one is noticed (its
-     * presses show up on that Xbox pad) and plays once, as the Xbox pad. 0 is
-     * Xbox controllers (XInput) only; 2 keeps every SDL pad. */
+    /* [input] other_controllers: every controller comes through SDL3 (toolkit
+     * sdl3_pads.c). 1, the default, is automatic: a pad Steam Input or
+     * DS4Windows also presents as an Xbox one is noticed (its presses show up
+     * on that Xbox pad) and plays once, as the Xbox pad. 2 keeps every pad.
+     * 0, "Xbox controllers only" while those came through XInput, is now 1. */
     if (!getenv("RECOMP_SDL_PADS") && cs_settings_path("settings.ini", path, sizeof path, 0)) {
         int v = (int)GetPrivateProfileIntA("input", "other_controllers", 1, path);
-        if (v == 0) _putenv_s("RECOMP_SDL_PADS", "0");
-        else if (v == 2) _putenv_s("RECOMP_SDL_PADS", "1");
+        if (v == 2) _putenv_s("RECOMP_SDL_PADS", "1");
     }
     /* [network] peers=host[,host...]: system link partners the LAN broadcast
      * does not reach (another subnet, a VPN such as Tailscale). The toolkit's
@@ -293,6 +313,9 @@ static int edid_vrr(const BYTE *e, DWORD n)
 
 /* The monitor's EDID from the registry: its device interface name,
  * \?\DISPLAY#<id>#<instance>#{guid}, names Enum\DISPLAY\<id>\<instance>. */
+#ifndef _WIN32
+static int monitor_vrr(const char *display) { (void)display; return 0; }
+#else
 static int monitor_vrr(const char *display)
 {
     DISPLAY_DEVICEA m;
@@ -319,6 +342,7 @@ static int monitor_vrr(const char *display)
     }
     return 0;
 }
+#endif
 
 float cs_settings_wide_aspect(const CsSettings *s, void *window)
 {

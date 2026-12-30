@@ -38,6 +38,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "cs_gpu.h"
 #include "cs_d3d11.h"
@@ -45,6 +46,8 @@
 bool nv2a_hook_pvideo_snapshot(uint32_t regs[0x1000 / 4], uint64_t *stop_generation);
 
 /* kernel/xbox_memory_layout.h (pinned toolkit f0f8a46) */
+void nv2a_pb_set_semaphore_chain(uint32_t device_ptr_va, uint32_t get_ptr_off);
+void nv2a_pb_set_fixups(uint32_t device_ptr_va, uint32_t table_off, uint32_t count_off);
 int xbox_Nv2aMirrorFence(uint32_t device_ptr_va, uint32_t put_off, uint32_t get_ptr_off);
 
 #define CS_D3D_DEVICE_PTR_VA   0x00317028u   /* title update; 0x00316FE8 on the disc build */
@@ -84,6 +87,7 @@ extern void nv2a_hook_init(ptrdiff_t xbox_mem_offset);
 extern bool nv2a_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
                                   uint32_t fault_xbox_va, int is_write);
 extern ptrdiff_t xbox_GetMemoryOffset(void);
+extern volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
 
 #define CS_NV2A_PVIDEO_VA   0xFD008000u
 #define CS_NV2A_PVIDEO_SIZE 0x1000u
@@ -92,7 +96,13 @@ static int s_pvideo_hooked;
 
 void cs_gpu_init(void)
 {
-    if (xbox_Nv2aMirrorFence(CS_D3D_DEVICE_PTR_VA, CS_D3D_FENCE_PUT_OFF,
+    const char *fm = getenv("RECOMP_CS_FENCE");
+    if (!(fm && !strcmp(fm, "mirror")))
+    {
+        nv2a_pb_set_semaphore_chain(CS_D3D_DEVICE_PTR_VA, CS_D3D_FENCE_GET_PTR);
+        nv2a_pb_set_fixups(CS_D3D_DEVICE_PTR_VA, 0x264u, 0x50u);     /* RunPushBuffer, 0x00312940 */
+    }
+    else if (xbox_Nv2aMirrorFence(CS_D3D_DEVICE_PTR_VA, CS_D3D_FENCE_PUT_OFF,
                              CS_D3D_FENCE_GET_PTR) != 0)
         fprintf(stderr, "[CS2] NV2A fence mirror: table full\n");
 
@@ -147,5 +157,66 @@ int cs_gpu_mmio_fault(void *exception_pointers)
             }
         }
         return handled;
+    }
+}
+/* How far the graphics got, for the freeze report: what D3D submitted, what came back as done, the fence the game last
+ * waited for in its own loop (0x000AD215), and the command words round D3D's latest fences. */
+void cs_gpu_state(char *out, size_t n)
+{
+    const uint8_t *m = (const uint8_t *)xbox_GetMemoryOffset();
+    volatile uint32_t *put = xbox_Nv2aRegPtr(0x800040u), *get = xbox_Nv2aRegPtr(0x800044u), *mark = xbox_Nv2aRegPtr(0x400B10u);
+    uint32_t dev = *(const volatile uint32_t *)(m + CS_D3D_DEVICE_PTR_VA), sem = 0, sub, i;
+    int k;
+    if (n) out[0] = 0;
+    if (!put || !get || !mark || dev < 0x10000u || dev >= 0x04000000u) return;
+#define G32(a) (*(const volatile uint32_t *)(m + (a)))
+    i = G32(dev + CS_D3D_FENCE_GET_PTR);
+    if (i >= 0x80000000u && i < 0x84000000u) sem = G32(i);
+    sub = G32(dev + CS_D3D_FENCE_PUT_OFF);
+    k = snprintf(out, n, "PUT %08X GET %08X marker %08X, fence submitted %u done %u waited %u, writer %08X;", *put, *get, *mark, sub, sem,
+                 G32(0x5BD99Cu), G32(dev));
+    for (i = 0; i < 6 && k > 0 && (size_t)k < n; i++) {
+        uint32_t f = sub - 2u - i * 2u, slot = dev + 0x64u + ((f >> 1) & 0x3Fu) * 8u, at = G32(slot + 4);
+        int ok = at >= 0x80000000u && at < 0x83FFFF00u;
+        k += snprintf(out + k, n - (size_t)k, " %u at %08X %08X=%u", G32(slot), at, ok ? G32(at + 8) : 0, ok ? G32(at + 12) : 0);
+    }
+#undef G32
+}
+
+#define CS_D3D_GAMMA_OFF   0x1E04u      /* two tables of 256 red, 256 green, 256 blue */
+#define CS_D3D_GAMMA_INDEX 0x240Cu      /* the one set last */
+int cs_gpu_gamma(uint8_t out[256][4])
+{
+    static int off = -1, log, seen;
+    static unsigned n;
+    const uint8_t *m = (const uint8_t *)xbox_GetMemoryOffset(), *t;
+    uint32_t dev = *(const volatile uint32_t *)(m + CS_D3D_DEVICE_PTR_VA), k, i, plain = 1, any = 0;
+    if (off < 0) {
+        const char *e = getenv("RECOMP_CS_GAMMA");      /* 0: without */
+        off = e && *e == '0'; log = getenv("RECOMP_CS_GAMMA_LOG") != NULL;
+    }
+    if (dev < 0x10000u || dev >= 0x04000000u) return 0;
+    k = *(const volatile uint32_t *)(m + dev + CS_D3D_GAMMA_INDEX);
+    if (k > 1) return 0;
+    t = m + dev + CS_D3D_GAMMA_OFF + k * 0x300u;
+    for (i = 0; i < 256; i++) {
+        out[i][0] = t[i]; out[i][1] = t[0x100 + i]; out[i][2] = t[0x200 + i]; out[i][3] = 255;
+        if (t[i] != i || t[0x100 + i] != i || t[0x200 + i] != i) plain = 0;
+        if (t[i] | t[0x100 + i] | t[0x200 + i]) any = 1;
+    }
+    if (any) seen = 1;                                  /* until one is set the tables are zero, which is not black */
+    if (log && n++ % 60 == 0) fprintf(stderr, "[CS-GPU] gamma %s: 16 > %u, 32 > %u, 64 > %u, 128 > %u, 192 > %u, 240 > %u\n",
+                                      !seen ? "not set" : plain ? "plain" : "curve", t[16], t[32], t[64], t[128], t[192], t[240]);
+    return seen && !plain && !off;
+}
+
+void cs_gpu_give_back(uint32_t va, uint32_t pitch, uint32_t w, uint32_t h, const uint8_t *px, uint32_t px_pitch, uint32_t px_w, uint32_t px_h, int blue)
+{
+    uint8_t *d = (uint8_t *)xbox_GetMemoryOffset() + va;
+    uint32_t x, y;
+    if ((va & 0x7FFFFFFFu) + (uint64_t)pitch * h > 0x04000000u || pitch < w) return;
+    for (y = 0; y < h; y++, d += pitch) {
+        const uint8_t *s = px + (size_t)((y * 2 + 1) * px_h / (h * 2)) * px_pitch;
+        for (x = 0; x < w; x++) d[x] = s[(size_t)((x * 2 + 1) * px_w / (w * 2)) * 4 + blue];
     }
 }

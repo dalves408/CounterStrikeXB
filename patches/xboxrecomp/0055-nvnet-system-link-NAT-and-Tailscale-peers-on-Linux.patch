@@ -1,0 +1,476 @@
+From 4d90c88879eb17149229ddfb65a941849fcd99a9 Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH 55/57] nvnet: system link, NAT and Tailscale peers on Linux
+
+---
+ src/kernel/console_id.c | 12 ++++--
+ src/kernel/net_host.h   | 41 ++++++++++++++++++
+ src/kernel/nvnet.c      | 44 +++++++++++++++----
+ src/kernel/nvnet_link.c | 95 +++++++++++++++++++++++++++++++++++------
+ src/kernel/nvnet_nat.c  | 27 +++++++-----
+ 5 files changed, 183 insertions(+), 36 deletions(-)
+ create mode 100644 src/kernel/net_host.h
+
+diff --git a/src/kernel/console_id.c b/src/kernel/console_id.c
+index 6838557..7953d0d 100644
+--- a/src/kernel/console_id.c
++++ b/src/kernel/console_id.c
+@@ -20,6 +20,8 @@
+ #include <windows.h>
+ #include <bcrypt.h>
+ #pragma comment(lib, "bcrypt.lib")
++#else
++#include "kernel.h"        /* xbox_XcHMAC */
+ #endif
+ 
+ static int s_done, s_have_eeprom, s_have_hdkey;
+@@ -68,6 +70,13 @@ static int hmac_sha1(const uint8_t *key, unsigned klen, const uint8_t *d, unsign
+     BCryptCloseAlgorithmProvider(alg, 0);
+     return st == 0;
+ }
++#else
++static int hmac_sha1(const uint8_t *key, unsigned klen, const uint8_t *d, unsigned n, uint8_t out[20])
++{
++    xbox_XcHMAC(key, klen, d, n, NULL, 0, out);
++    return 1;
++}
++#endif
+ 
+ static void rc4(const uint8_t *key, unsigned klen, uint8_t *d, unsigned n)
+ {
+@@ -97,9 +106,6 @@ static int decrypt_section(const uint8_t key[16])
+     s_game_region = rd32(sec + 24);
+     return 1;
+ }
+-#else
+-static int decrypt_section(const uint8_t key[16]) { (void)key; return 0; }
+-#endif
+ 
+ void xbox_ConsoleIdInit(void)
+ {
+diff --git a/src/kernel/net_host.h b/src/kernel/net_host.h
+new file mode 100644
+index 0000000..7dfc031
+--- /dev/null
++++ b/src/kernel/net_host.h
+@@ -0,0 +1,41 @@
++/*
++ * net_host.h -- the host's sockets for the network model (nvnet.c, nvnet_link.c, nvnet_nat.c): Winsock on Windows; on
++ * Linux and Android the BSD calls behind the few Winsock names those files use.
++ */
++#ifndef NET_HOST_H
++#define NET_HOST_H
++
++#if defined(_WIN32)
++#include <winsock2.h>
++#include <ws2tcpip.h>
++typedef int net_socklen;
++#define NET_SELECT_N(s) 0
++static __inline SOCKET net_udp_socket(void)
++{ return WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_NO_HANDLE_INHERIT); }
++#else
++#include "platform/win32_compat.h"
++#include <arpa/inet.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <sys/select.h>
++#include <sys/socket.h>
++#include <unistd.h>
++/* the title's own Winsock names may already be there as macros (its compatibility headers) */
++#undef INVALID_SOCKET
++#undef closesocket
++#undef WSAGetLastError
++#define SOCKET            int
++#define INVALID_SOCKET    (-1)
++#define closesocket       close
++#define WSAGetLastError() errno
++#define NET_SELECT_N(s)   ((s) + 1)
++#ifndef strtok_s
++#define strtok_s strtok_r
++#endif
++typedef socklen_t net_socklen;
++static inline int net_udp_socket(void) { return socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP); }
++#endif
++
++#endif
+diff --git a/src/kernel/nvnet.c b/src/kernel/nvnet.c
+index b1fd260..0ec922f 100644
+--- a/src/kernel/nvnet.c
++++ b/src/kernel/nvnet.c
+@@ -30,16 +30,26 @@
+ 
+ extern ptrdiff_t xbox_GetMemoryOffset(void);
+ 
+-#if defined(_WIN32)
++#if defined(_WIN32) || (defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)))
++#if !defined(_WIN32)
++#include <unistd.h>
++#if defined(__aarch64__)
++#include "../platform/mmio_decode_a64.h"
++#else
++#include "../platform/mmio_decode_x86_64.h"
++#endif
++#endif
+ 
+ typedef void (*recomp_func_t)(void);
+ extern recomp_func_t recomp_lookup(uint32_t xbox_va);
+ extern int  xbox_worker_stack_alloc(void);
+ extern void xbox_worker_stack_free(int slot);
+ extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
+-extern __declspec(thread) uint32_t g_eax, g_ecx, g_edx, g_esp;
+-extern __declspec(thread) uint32_t g_ebx, g_esi, g_edi;
+-extern __declspec(thread) uint32_t g_fs_base;
++#ifndef RECOMP_REGS_SLOT
++extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
++extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
++extern RECOMP_TLS uint32_t g_fs_base;
++#endif
+ extern uint32_t xbox_AllocThreadTib(void);
+ 
+ #define NIC_BASE    0xFEF00000u
+@@ -200,10 +210,16 @@ void xbox_ConsoleMac(uint8_t mac[6])
+     }
+     {
+         char name[256];
+-        DWORD n = sizeof name;
+         uint32_t h = 2166136261u;
+-        DWORD i;
+-        if (!GetComputerNameA(name, &n)) { strcpy(name, "xbox"); n = 4; }
++        size_t i, n;
++#if defined(_WIN32)
++        DWORD len = sizeof name;
++        if (!GetComputerNameA(name, &len)) strcpy(name, "xbox");
++#else
++        if (gethostname(name, sizeof name) != 0) strcpy(name, "xbox");
++        name[sizeof name - 1] = 0;
++#endif
++        n = strlen(name);
+         for (i = 0; i < n; i++) h = (h ^ (uint8_t)name[i]) * 16777619u;
+         mac[0] = 0x00; mac[1] = 0x50; mac[2] = 0xF2;
+         mac[3] = (uint8_t)(h >> 16); mac[4] = (uint8_t)(h >> 8); mac[5] = (uint8_t)h;
+@@ -621,9 +637,21 @@ int xbox_NvnetHandleMmio(void *ctx, uint32_t va)
+     int ok;
+     if (!xbox_NvnetOwnsAddress(va))
+         return 0;
++#if defined(_WIN32)
+     ok = mmio_emulate((PCONTEXT)ctx, va - NIC_BASE, NULL, nic_read, nic_write);
++#elif defined(__aarch64__)
++    ok = mmio_emulate_a64((ucontext_t *)ctx, va - NIC_BASE, NULL, nic_read, nic_write);
++#else
++    ok = mmio_emulate_x86_64((ucontext_t *)ctx, va - NIC_BASE, NULL, nic_read, nic_write);
++#endif
+     if (!ok && s_undecoded++ < 20) {
++#if defined(_WIN32)
+         const uint8_t *ip = (const uint8_t *)((PCONTEXT)ctx)->Rip;
++#elif defined(__aarch64__)
++        const uint8_t *ip = (const uint8_t *)(uintptr_t)A64_CTX_PC((ucontext_t *)ctx);
++#else
++        const uint8_t *ip = (const uint8_t *)MMIO_CTX_PC((ucontext_t *)ctx);
++#endif
+         fprintf(stderr, "  [NVNET] undecoded access at +0x%03X: %02X %02X %02X %02X %02X %02X\n",
+                 va - NIC_BASE, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5]);
+     }
+@@ -794,7 +822,7 @@ void xbox_NvnetReport(void)
+             REG(R_IRQ_STATUS), REG(R_IRQ_MASK), REG(R_TXRX_CONTROL), REG(R_RX_CONTROL), REG(R_TX_CONTROL));
+ }
+ 
+-#else   /* POSIX hosts: not yet */
++#else   /* other hosts: not yet */
+ void xbox_NvnetInit(void) {}
+ int  xbox_NvnetOwnsAddress(uint32_t va) { (void)va; return 0; }
+ int  xbox_NvnetHandleMmio(void *ctx, uint32_t va) { (void)ctx; (void)va; return 0; }
+diff --git a/src/kernel/nvnet_link.c b/src/kernel/nvnet_link.c
+index c4af931..c01e04d 100644
+--- a/src/kernel/nvnet_link.c
++++ b/src/kernel/nvnet_link.c
+@@ -30,10 +30,14 @@
+  * is this PC's, port RECOMP_NET_PORT) frames also go there without the tag,
+  * and untagged datagrams from exactly that address are taken as frames.
+  */
++#if defined(_WIN32) || defined(__linux__)
++#include "net_host.h"
+ #if defined(_WIN32)
+-#include <winsock2.h>
+-#include <ws2tcpip.h>
+ #include <iphlpapi.h>
++#else
++#include <ifaddrs.h>
++#include <net/if.h>
++#endif
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -65,6 +69,29 @@ static volatile LONG s_ts_up;
+ static HANDLE s_ts_wake;
+ static int s_ts_allowed;
+ 
++#if !defined(_WIN32)
++/* `tailscale status --json` from the PATH; its output (malloc'd) or NULL without the tool. */
++static char *ts_run(void)
++{
++    char *out = NULL, *n;
++    size_t len = 0, cap = 0, got;
++    FILE *p = popen("timeout 5 tailscale status --json 2>/dev/null", "r");
++    if (!p) return NULL;
++    for (;;) {
++        if (len + 4097 > cap) {
++            cap = (len + 4097) * 2;
++            if (cap > 8u * 1024 * 1024 || !(n = (char *)realloc(out, cap))) break;
++            out = n;
++        }
++        if ((got = fread(out + len, 1, 4096, p)) == 0) break;
++        len += got;
++    }
++    pclose(p);
++    if (!len) { free(out); return NULL; }
++    out[len] = 0;
++    return out;
++}
++#else
+ /* Runs `"<exe>" status --json` with no window; returns its stdout (malloc'd) or NULL. */
+ static char *ts_run(const char *exe)
+ {
+@@ -122,6 +149,7 @@ static char *ts_run(const char *exe)
+     CloseHandle(rd);
+     return out;
+ }
++#endif
+ 
+ /* The end of the JSON value starting at p (an object or array), honouring strings. */
+ static const char *json_skip(const char *p)
+@@ -203,7 +231,6 @@ static DWORD WINAPI ts_thread(LPVOID unused)
+     int last = -1;
+     (void)unused;
+     for (;;) {
+-        char exe[MAX_PATH], pf[MAX_PATH];
+         uint32_t ip[TS_MAX_PEERS];
+         int n = 0, found = 0;
+         if (!s_ts_up) {                         /* Tailscale disconnected: forget its peers and wait */
+@@ -216,6 +243,8 @@ static DWORD WINAPI ts_thread(LPVOID unused)
+             WaitForSingleObject(s_ts_wake, INFINITE);
+             continue;
+         }
++#if defined(_WIN32)
++        char exe[MAX_PATH], pf[MAX_PATH];
+         DWORD got = GetEnvironmentVariableA("ProgramFiles", pf, sizeof pf);
+         if (got && got < sizeof pf - 32) {
+             snprintf(exe, sizeof exe, "%s\\Tailscale\\tailscale.exe", pf);
+@@ -227,6 +256,12 @@ static DWORD WINAPI ts_thread(LPVOID unused)
+             char *json = ts_run(exe);
+             if (json) { n = ts_parse(json, ip, TS_MAX_PEERS); free(json); }
+         }
++#else
++        {
++            char *json = ts_run();
++            if (json) { found = 1; n = ts_parse(json, ip, TS_MAX_PEERS); free(json); }
++        }
++#endif
+         EnterCriticalSection(&s_ts_lock);
+         memcpy(s_ts_ip, ip, sizeof ip[0] * (size_t)n);
+         s_ts_n = n;
+@@ -237,7 +272,7 @@ static DWORD WINAPI ts_thread(LPVOID unused)
+             last = n;
+         }
+         if (!found) {                           /* adapter without the command-line tool: LAN only */
+-            fprintf(stderr, "  [NVNET] Tailscale: adapter is up but tailscale.exe was not found, "
++            fprintf(stderr, "  [NVNET] Tailscale: adapter is up but its command-line tool was not found, "
+                             "LAN only (add the other players to [network] peers=)\n");
+             return 0;
+         }
+@@ -282,10 +317,33 @@ static void add_dest(uint32_t addr_be, unsigned short port)
+  * is reached too. */
+ static void scan_dests(void)
+ {
++    const char *peers = getenv("RECOMP_NET_PEERS");
++    int ts_up = 0;
++#if !defined(_WIN32)
++    struct ifaddrs *ifs = NULL, *a;
++
++    s_ndest = 0;
++    if (getifaddrs(&ifs) == 0) {
++        for (a = ifs; a; a = a->ifa_next) {
++            const struct sockaddr_in *sa = (const struct sockaddr_in *)a->ifa_addr;
++            const struct sockaddr_in *nm = (const struct sockaddr_in *)a->ifa_netmask;
++            uint32_t ip, mask;
++            if (!sa || !nm || sa->sin_family != AF_INET || !(a->ifa_flags & IFF_UP) || (a->ifa_flags & IFF_LOOPBACK))
++                continue;
++            ip = ntohl(sa->sin_addr.s_addr);
++            mask = ntohl(nm->sin_addr.s_addr);
++            if (strstr(a->ifa_name, "tailscale") || (mask == 0xFFFFFFFFu && (ip & 0xFFC00000u) == 0x64400000u))
++                ts_up = 1;                      /* 100.64.0.0/10, one address: Tailscale's */
++            if (mask == 0 || mask >= 0xFFFFFFFEu || !(a->ifa_flags & IFF_BROADCAST))
++                continue;
++            add_dest(htonl(ip | ~mask), s_port);
++        }
++        freeifaddrs(ifs);
++    }
++#else
+     ULONG size = 16 * 1024;
+     IP_ADAPTER_ADDRESSES *aa = NULL, *a;
+-    const char *peers = getenv("RECOMP_NET_PEERS");
+-    int tries, ts_up = 0;
++    int tries;
+ 
+     s_ndest = 0;
+     for (tries = 0; tries < 3; tries++) {
+@@ -319,6 +377,7 @@ static void scan_dests(void)
+         }
+     }
+     free(aa);
++#endif
+     ts_seen(ts_up);
+     if (s_ndest == 0)
+         add_dest(htonl(INADDR_BROADCAST), s_port);
+@@ -350,27 +409,34 @@ static void scan_dests(void)
+ 
+ int nvlink_open(const uint8_t mac[6])
+ {
+-    WSADATA wd;
+     struct sockaddr_in me;
+-    BOOL on = TRUE;
++    int on = 1;
+     const char *p = getenv("RECOMP_NET_PORT");
+     int i;
+ 
+     memcpy(s_mac, mac, 6);
+     if (p && atoi(p) > 0 && atoi(p) < 65536)
+         s_port = (unsigned short)atoi(p);
+-    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0)
+-        return -1;
++#if defined(_WIN32)
++    {
++        WSADATA wd;
++        if (WSAStartup(MAKEWORD(2, 2), &wd) != 0)
++            return -1;
++    }
++#endif
+     /* Not inheritable: a title that relaunches itself (XLaunchNewImage as a new
+      * process) would hand this socket to its successor, keep the port bound
+      * after it exits, and the frames sent to it would go to a socket nobody
+      * reads. */
+-    s_sock = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_NO_HANDLE_INHERIT);
++    s_sock = net_udp_socket();
+     if (s_sock == INVALID_SOCKET)
+         return -1;
++#if defined(_WIN32)
+     SetHandleInformation((HANDLE)s_sock, HANDLE_FLAG_INHERIT, 0);
++#endif
+     setsockopt(s_sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&on, sizeof on);
+     setsockopt(s_sock, SOL_SOCKET, SO_BROADCAST, (const char *)&on, sizeof on);
++#if defined(_WIN32)
+     {   /* A datagram to a closed port (a peer not started yet, xemu between
+          * restarts) makes Windows fail the socket's next receive with
+          * WSAECONNRESET. Turn that report off: UDP has no connection. */
+@@ -378,6 +444,7 @@ int nvlink_open(const uint8_t mac[6])
+         DWORD got = 0;
+         WSAIoctl(s_sock, _WSAIOW(IOC_VENDOR, 12) /* SIO_UDP_CONNRESET */, &off, sizeof off, NULL, 0, &got, NULL, NULL);
+     }
++#endif
+     memset(&me, 0, sizeof me);
+     me.sin_family = AF_INET;
+     me.sin_addr.s_addr = htonl(INADDR_ANY);
+@@ -463,13 +530,13 @@ int nvlink_recv(uint8_t *frame, int max, int timeout_ms)
+     if (s_sock == INVALID_SOCKET) { Sleep((DWORD)timeout_ms); return 0; }
+     FD_ZERO(&rs); FD_SET(s_sock, &rs);
+     tv.tv_sec = 0; tv.tv_usec = timeout_ms * 1000;
+-    if (select(0, &rs, NULL, NULL, &tv) <= 0)
++    if (select(NET_SELECT_N(s_sock), &rs, NULL, NULL, &tv) <= 0)
+         return 0;
+     int off = 4;
+     s_last_xemu = 0;
+     {
+         struct sockaddr_in from;
+-        int fl = sizeof from;
++        net_socklen fl = sizeof from;
+         n = recvfrom(s_sock, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+         if (n >= 14 && s_xemu.sin_port && from.sin_port == s_xemu.sin_port &&
+             from.sin_addr.s_addr == s_xemu.sin_addr.s_addr && memcmp(buf, LINK_MAGIC, 4) != 0)
+@@ -486,7 +553,7 @@ int nvlink_recv(uint8_t *frame, int max, int timeout_ms)
+     return n;
+ }
+ 
+-#else   /* POSIX: not yet */
++#else   /* other hosts: not yet */
+ #include <stdint.h>
+ #include "nvnet_link.h"
+ int  nvlink_open(const uint8_t mac[6]) { (void)mac; return -1; }
+diff --git a/src/kernel/nvnet_nat.c b/src/kernel/nvnet_nat.c
+index e77e686..acdcfc0 100644
+--- a/src/kernel/nvnet_nat.c
++++ b/src/kernel/nvnet_nat.c
+@@ -31,9 +31,8 @@
+ #include "nvnet_nat.h"
+ #include "console_id.h"
+ 
+-#if defined(_WIN32)
+-#include <winsock2.h>
+-#include <ws2tcpip.h>
++#if defined(_WIN32) || defined(__linux__)
++#include "net_host.h"
+ #include <ctype.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -145,9 +144,8 @@ static UdpMap *udp_for(uint16_t cport)
+     }
+     if (free_i < 0) return NULL;
+     {
+-        SOCKET s = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_NO_HANDLE_INHERIT);
++        SOCKET s = net_udp_socket();
+         struct sockaddr_in a;
+-        u_long nb = 1;
+         if (s == INVALID_SOCKET) return NULL;
+         memset(&a, 0, sizeof a);
+         a.sin_family = AF_INET;
+@@ -156,12 +154,16 @@ static UdpMap *udp_for(uint16_t cport)
+             a.sin_port = 0;
+             bind(s, (struct sockaddr *)&a, sizeof a);
+         }
+-        ioctlsocket(s, FIONBIO, &nb);
++#if defined(_WIN32)
++        { u_long nb = 1; ioctlsocket(s, FIONBIO, &nb); }
++#else
++        fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
++#endif
+         s_udp[free_i].s = s;
+         s_udp[free_i].cport = cport;
+         s_udp[free_i].used = now;
+         {
+-            int len = sizeof a;
++            net_socklen len = sizeof a;
+             getsockname(s, (struct sockaddr *)&a, &len);
+             fprintf(stderr, "  [NAT] console UDP port %u -> host port %u\n", cport, ntohs(a.sin_port));
+         }
+@@ -367,20 +369,23 @@ static DWORD WINAPI nat_thread(LPVOID unused)
+         struct timeval tv = { 0, 5000 };
+         SOCKET socks[MAX_UDP];
+         uint16_t cports[MAX_UDP];
+-        int i, n = 0;
++        int i, n = 0, top = 0;
+         FD_ZERO(&rs);
+         EnterCriticalSection(&s_lock);
+         for (i = 0; i < MAX_UDP; i++)
+             if (s_udp[i].s != INVALID_SOCKET) {
+                 socks[n] = s_udp[i].s; cports[n] = s_udp[i].cport;
+-                FD_SET(socks[n], &rs); n++;
++                FD_SET(socks[n], &rs);
++                if ((int)socks[n] > top) top = (int)socks[n];
++                n++;
+             }
+         LeaveCriticalSection(&s_lock);
+         if (!n) { Sleep(5); continue; }
+-        if (select(0, &rs, NULL, NULL, &tv) <= 0) continue;
++        if (select(NET_SELECT_N(top), &rs, NULL, NULL, &tv) <= 0) continue;
+         for (i = 0; i < n; i++) {
+             struct sockaddr_in from;
+-            int fl = sizeof from, got;
++            net_socklen fl = sizeof from;
++            int got;
+             if (!FD_ISSET(socks[i], &rs)) continue;
+             while ((got = recvfrom(socks[i], (char *)buf + 8, 65536, 0, (struct sockaddr *)&from, &fl)) > 0) {
+                 uint32_t rip = ntohl(from.sin_addr.s_addr);
+-- 
+2.56.1.windows.1
+

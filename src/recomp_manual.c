@@ -24,7 +24,9 @@
 #include "cs_kernel.h"
 #include "cs_launch.h"
 #include "cs_mouse.h"
+#include "cs_bot.h"
 #include "cs_wide.h"
+#include "cs_voice.h"
 
 /* ── ICALL trace ring buffer ───────────────────────────────── */
 
@@ -117,6 +119,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 void sub_0019E1F0_enter(void)
 {
     cs_mouse_look();
+    cs_bot_tick();
 }
 
 /* The game's UI command runner (edx: the command text, e.g. "open
@@ -127,6 +130,38 @@ void sub_000CA3B0(void)
 {
     if (cs_mouse_ui_refuse()) return;
     sub_000CA3B0_gen();
+}
+
+/* Voice chat (src/cs_voice.c). The game's only setter of "voice through the
+ * TV" (its argument: 0 the headset, 1 the speakers). The headset path runs
+ * through an effect of the sound chip's DSP that is not emulated, and would be
+ * crackle; the speakers play all of it. The profile's own option is kept. */
+void sub_000EF780_enter(void)
+{
+    cs_voice_to_speakers();
+}
+
+/* The voices' routing, for every change of the players: the game sets their
+ * volume only at the match's start, so whoever joined later was at full volume.
+ * And that volume itself (cs_voice.c). */
+extern void sub_000EF6B0_gen(void);
+extern void sub_000EF810_gen(void);
+void sub_000EF6B0(void)
+{
+    sub_000EF6B0_gen();
+    cs_voice_volume_again();
+}
+void sub_000EF810(void)
+{
+    uint32_t set = cs_voice_volume_begin();
+    sub_000EF810_gen();
+    cs_voice_volume_end(set);
+}
+
+/* DirectSound's output channel packing, with each channel held to its 5 bits. */
+void sub_0024AEDD(void)
+{
+    cs_voice_mixbins();
 }
 
 /* Widescreen (src/cs_wide.c): the engine's gluPerspective gets the wider

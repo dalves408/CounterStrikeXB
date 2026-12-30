@@ -92,7 +92,6 @@ static const char k_head[] =
 "cbuffer C : register(b0) { float2 surf; float2 tdim; uint textured; uint afunc; float aref; uint opaque; uint dbg; uint3 pad; };\n"
 "cbuffer V : register(b2) { float4 c[192]; };\n"
 "cbuffer P : register(b3) { uint in_base; uint in_n; float2 aa; uint fog_en; uint fog_mode; float2 fog_p; float2 wx; float2 wpad; };\n"
-"Buffer<float4> vin : register(t0);\n"
 "struct VO { float4 pos : SV_Position; float4 c : COLOR0; float4 d1 : TEXCOORD1;\n"
 "            float4 t0 : TEXCOORD2; float4 t1 : TEXCOORD3; float4 t2 : TEXCOORD4; float4 t3 : TEXCOORD5; float fog : TEXCOORD6; };\n"
 "float4 cr(int i) { return c[(i >= 0 && i < 192) ? i : 0]; }\n"
@@ -112,21 +111,22 @@ static const char k_head[] =
 "  else f = fog_p.x + d * fog_p.y - 1.0;\n"
 "  if (fog_mode == 0x802u || fog_mode == 0x803u || fog_mode == 0x804u) f = abs(f);\n"
 "  if (f != f) f = 1.0;\n"
-"  return saturate(f); }\n"
-"VO main(uint vid : SV_VertexID) {\n"
-"  float4 R[13], O[13]; int a0 = 0; uint b = in_base + vid * in_n;\n"
+"  return saturate(f); }\n";
+
+static const char k_regs[] =
+"  float4 R[13], O[13]; int a0 = 0;\n"
 "  [unroll] for (int k = 0; k < 13; k++) { R[k] = float4(0, 0, 0, 0); O[k] = float4(0, 0, 0, 0); }\n"
 "  O[3].w = 1.0; O[4].w = 1.0; O[9].w = 1.0; O[10].w = 1.0; O[11].w = 1.0; O[12].w = 1.0;\n";
 
 static const char k_tail[] =
 "  VO o; float4 P = R[12]; float w = P.w; if (asuint(w) == 0u) w = 1.0;\n"
-"  float nx = (P.x * wx.x + wx.y) * aa.x / surf.x * 2.0 - 1.0, ny = 1.0 - P.y * aa.y / surf.y * 2.0;\n"
+"  float nx = (P.x * wx.x + wx.y) * aa.x / surf.x * 2.0 - 1.0, ny = 1.0 - (P.y * wpad.x + wpad.y) * aa.y / surf.y * 2.0;\n"
 "  float nz = min(P.z / 16777215.0, 1.0);\n"
 "  o.pos = float4(nx * w, ny * w, nz * w, w);\n"
 "  o.c = saturate(O[3]); o.d1 = saturate(O[4]); o.t0 = O[9]; o.t1 = O[10]; o.t2 = O[11]; o.t3 = O[12];\n"
 "  o.fog = fogf(O[5].x); return o; }\n";
 
-size_t cs_vsh_to_hlsl(const uint32_t (*prog)[4], uint32_t count, uint32_t mask, char *buf, size_t n)
+static size_t translate(const uint32_t (*prog)[4], uint32_t count, uint32_t mask, int attrs, char *buf, size_t n)
 {
     Out o;
     uint32_t i, k, slot = 0;
@@ -136,9 +136,17 @@ size_t cs_vsh_to_hlsl(const uint32_t (*prog)[4], uint32_t count, uint32_t mask, 
     if (!n) return 0;
     buf[0] = 0;
     put(&o, "%s", k_head);
-    for (k = 0; k < 16; k++)
+    if (attrs) {
+        put(&o, "struct VI {");
+        for (k = 0; k < 16; k++)
+            if (mask >> k & 1) { put(&o, " float4 a%u : ATTR%u;", slot, slot); slot++; }
+        put(&o, " };\nVO main(VI i) {\n%s", k_regs);
+    } else
+        put(&o, "Buffer<float4> vin : register(t0);\nVO main(uint vid : SV_VertexID) {\n%s"
+                "  uint b = in_base + vid * in_n;\n", k_regs);
+    for (k = 0, slot = 0; k < 16; k++)
         if (mask >> k & 1)
-            put(&o, "  float4 v%u = vin[b + %uu];\n", k, slot++);
+            put(&o, attrs ? "  float4 v%u = i.a%u;\n" : "  float4 v%u = vin[b + %uu];\n", k, slot++);
 
     for (i = 0; i < count; i++) {
         const uint32_t *ins = prog[i];
@@ -201,4 +209,14 @@ size_t cs_vsh_to_hlsl(const uint32_t (*prog)[4], uint32_t count, uint32_t mask, 
     }
     put(&o, "%s", k_tail);
     return o.overflow ? 0 : o.len;
+}
+
+size_t cs_vsh_to_hlsl(const uint32_t (*prog)[4], uint32_t count, uint32_t mask, char *buf, size_t n)
+{
+    return translate(prog, count, mask, 0, buf, n);
+}
+
+size_t cs_vsh_to_hlsl_attr(const uint32_t (*prog)[4], uint32_t count, uint32_t mask, char *buf, size_t n)
+{
+    return translate(prog, count, mask, 1, buf, n);
 }

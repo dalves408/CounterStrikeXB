@@ -1,0 +1,880 @@
+From 020084bfda3d257956aaa8355737ad36b5fc4910 Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH 53/57] platform: guest memory, device traps, clocks and exits
+ on Linux
+
+---
+ src/kernel/xbox_memory_layout.c   |  90 ++++++++++++++++++---
+ src/nv2a/nv2a_mmio_hook.c         |  69 +++++++++++++++-
+ src/platform/host_time.c          |  65 +++++++++++++++
+ src/platform/mmio_decode_x86_64.h | 117 +++++++++++++++++++++++++++
+ src/platform/recomp_exit_hook.c   |  28 ++++++-
+ src/platform/recomp_exit_hook.h   |  14 ++--
+ src/platform/win32_compat.c       | 126 ++++++++++++++++++++----------
+ src/platform/win32_compat.h       |  34 +++++---
+ 8 files changed, 474 insertions(+), 69 deletions(-)
+
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index d4df2ae..37438fd 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -27,6 +27,9 @@
+ #include <setjmp.h>
+ #if !defined(_WIN32)
+ #include <unistd.h>   /* _exit */
++#if defined(__linux__)
++#include <sys/syscall.h>   /* memfd_create */
++#endif
+ #endif
+ 
+ /* XBE header field offsets (per xboxdevwiki.net/Xbe) */
+@@ -84,10 +87,15 @@ static void *g_mirror_views[XBOX_NUM_MIRRORS] = {0};
+  * question. */
+ static void *g_span_base = NULL;
+ static size_t g_span_size = 0;
+-/* POSIX, RECOMP_EXT_VMA only: the span holds the whole 4 GB guest window, and
++/* POSIX, with HOLD_WHOLE_WINDOW or RECOMP_EXT_VMA: the span holds the whole 4 GB guest window, and
+  * every fixed-address window is carved out of it (layout_map_view,
+  * layout_commit_at). See the span reservation in xbox_MemoryLayoutInit. */
+ static int g_span_whole_window = 0;
++#if defined(__linux__)
++#define HOLD_WHOLE_WINDOW 1
++#else
++#define HOLD_WHOLE_WINDOW 0
++#endif
+ 
+ /* POSIX: hand back the part of our span reservation a fixed-address window is
+  * about to take. Only when the span holds the whole window; the stock span
+@@ -95,6 +103,16 @@ static int g_span_whole_window = 0;
+  * atomic: the slice is unmapped, then mapped again with MAP_FIXED_NOREPLACE,
+  * and another thread's mmap could land in between. The window's map then fails
+  * and says so, as it did before the span held it. */
++#if !defined(_WIN32)
++LPVOID xbox_MapOverReserved(HANDLE mapping, SIZE_T count, LPVOID baseAddr);   /* win32_compat.c */
++/* The span holds the whole window and this range lies inside it: the window can replace its slice in one step
++ * (xbox_MapOverReserved) instead of freeing it first. */
++static int span_holds(void *addr, size_t size)
++{
++    uintptr_t a = (uintptr_t)addr, lo = (uintptr_t)g_span_base;
++    return g_span_whole_window && a >= lo && a + size <= lo + g_span_size;
++}
++#endif
+ static void span_release_for(void *addr, size_t size)
+ {
+ #if !defined(_WIN32)
+@@ -286,6 +304,10 @@ static void *layout_map_view(HANDLE mapping, size_t size, void *addr)
+                                 MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE,
+                                 NULL, 0);
+     }
++#endif
++#if !defined(_WIN32)
++    if (span_holds(addr, size))
++        return xbox_MapOverReserved(mapping, size, addr);
+ #endif
+     span_release_for(addr, size);
+     return MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size, addr);
+@@ -306,6 +328,10 @@ static void *layout_commit_at(void *addr, size_t size)
+             return NULL;
+         return VirtualAlloc(addr, size, MEM_COMMIT, PAGE_READWRITE);
+     }
++#endif
++#if !defined(_WIN32)
++    if (span_holds(addr, size))
++        return xbox_MapOverReserved(NULL, size, addr);
+ #endif
+     span_release_for(addr, size);
+     return VirtualAlloc(addr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+@@ -591,6 +617,12 @@ static void *g_ac97_page = NULL;      /* host address of the trapped page */
+ static void *g_ac97_veh  = NULL;
+ static RECOMP_TLS int s_ac97_stepping = 0;
+ 
++/* POSIX: the same page mapped a second time, writable, so that a serviced
++ * write does not have to open the guest's view and close it again: two
++ * mprotect calls, 2,000 times a second in play, each holding up every thread
++ * of the process. NULL when the host would not give one. */
++static void *g_ac97_alias = NULL;
++
+ static void ac97_clear_reset_bits(void)
+ {
+     /* Every bus-master channel, not the three a PC AC'97 has.
+@@ -605,7 +637,7 @@ static void ac97_clear_reset_bits(void)
+     uint32_t off;
+ 
+     for (off = 0x10B; off < 0x180; off += 0x10) {
+-        volatile uint8_t *r = (volatile uint8_t *)((char *)g_ac97_page + off);
++        volatile uint8_t *r = (volatile uint8_t *)((char *)(g_ac97_alias ? g_ac97_alias : g_ac97_page) + off);
+         if (*r & AC97_RR)
+             *r = (uint8_t)(*r & ~AC97_RR);
+     }
+@@ -687,6 +719,29 @@ static void ac97_posix_wr(void *dev, uint32_t off, uint64_t v, int size)
+  * was serviced. */
+ static volatile int g_ac97_posix_lock;
+ 
++/* The second view: the page's bytes move to a shared memory file, mapped over
++ * the guest's page read-only and once more, writable, wherever it fits. */
++static void ac97_map_alias(void)
++{
++#if defined(__linux__) && defined(SYS_memfd_create)
++    int fd = (int)syscall(SYS_memfd_create, "ac97", 0u);
++    void *a;
++
++    if (fd < 0)
++        return;
++    a = ftruncate(fd, (off_t)g_ac97_hsize) == 0
++        ? mmap(NULL, g_ac97_hsize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
++    if (a != MAP_FAILED) {
++        memcpy(a, g_ac97_page, g_ac97_hsize);
++        if (mmap(g_ac97_page, g_ac97_hsize, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) == g_ac97_page)
++            g_ac97_alias = a;
++        else
++            munmap(a, g_ac97_hsize);
++    }
++    close(fd);
++#endif
++}
++
+ int xbox_Ac97PosixFault(void *ucv, uintptr_t fault)
+ {
+     int ok;
+@@ -707,22 +762,23 @@ int xbox_Ac97PosixFault(void *ucv, uintptr_t fault)
+         ;
+     /* Not opened: the emulated store would fault again on this thread,
+      * which holds the lock it would then spin on. Let it be reported. */
+-    if (mprotect(g_ac97_page, g_ac97_hsize, PROT_READ | PROT_WRITE) != 0) {
++    if (!g_ac97_alias && mprotect(g_ac97_page, g_ac97_hsize, PROT_READ | PROT_WRITE) != 0) {
+         __atomic_store_n(&g_ac97_posix_lock, 0, __ATOMIC_RELEASE);
+         return 0;
+     }
+ #if defined(__aarch64__)
+     ok = mmio_emulate_a64((ucontext_t *)ucv,
+                           (uint32_t)(fault - (uintptr_t)g_ac97_page),
+-                          g_ac97_page, ac97_posix_rd, ac97_posix_wr);
++                          g_ac97_alias ? g_ac97_alias : g_ac97_page, ac97_posix_rd, ac97_posix_wr);
+ #else
+     ok = mmio_emulate_x86_64((ucontext_t *)ucv,
+                              (uint32_t)(fault - (uintptr_t)g_ac97_page),
+-                             g_ac97_page, ac97_posix_rd, ac97_posix_wr);
++                             g_ac97_alias ? g_ac97_alias : g_ac97_page, ac97_posix_rd, ac97_posix_wr);
+ #endif
+     if (ok)
+         ac97_clear_reset_bits();
+-    mprotect(g_ac97_page, g_ac97_hsize, PROT_READ);
++    if (!g_ac97_alias)
++        mprotect(g_ac97_page, g_ac97_hsize, PROT_READ);
+     __atomic_store_n(&g_ac97_posix_lock, 0, __ATOMIC_RELEASE);
+     return ok;
+ }
+@@ -747,7 +803,8 @@ static void ac97_arm_write_trap(void)
+     return;
+ #endif
+     g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
+-#if !defined(_WIN32) && defined(__aarch64__)
++#if !defined(_WIN32) && (defined(__aarch64__) \
++        || (defined(__x86_64__) && defined(__linux__)))
+     (void)old;
+     g_ac97_hsize = (size_t)sysconf(_SC_PAGESIZE);
+     if (g_ac97_hsize < AC97_TRAP_BYTES)
+@@ -758,9 +815,10 @@ static void ac97_arm_write_trap(void)
+                         " a channel reset will spin\n");
+         return;
+     }
++    ac97_map_alias();
+     fprintf(stderr, "  AC97: bus-master writes trapped at 0x%08X"
+-                    " (POSIX; channel reset completes on write)\n",
+-            XBOX_MCPX_BASE + AC97_NABM_OFFSET);
++                    " (POSIX; channel reset completes on write%s)\n",
++            XBOX_MCPX_BASE + AC97_NABM_OFFSET, g_ac97_alias ? "; two views" : "");
+     return;
+ #endif
+     /* First, so it runs before the game target's own crash reporter, which
+@@ -872,6 +930,14 @@ int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
+         return 1;
+     if (xbox_OhciOwnsAddress(va))
+         return xbox_OhciHandleMmio(ucv, va);
++    if (xbox_NvnetOwnsAddress(va))
++        return xbox_NvnetHandleMmio(ucv, va);
++#if defined(__linux__)
++    if (va >= 0xFD008000u && va < 0xFD009000u) {      /* NV2A PVIDEO, when nv2a_hook_init trapped it */
++        extern int nv2a_hook_handle_mmio_posix(void *ucv, uint32_t va);
++        return nv2a_hook_handle_mmio_posix(ucv, va);
++    }
++#endif
+ #else
+     (void)ucv; (void)fault;
+ #endif
+@@ -2678,8 +2744,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+          * GUEST_VMEM_TOP pushed the contiguous window onto the neighbour
+          * instead. Each fixed window is carved out of the span as it is
+          * mapped, and guest_vmem's range is handed over just before
+-         * guest_vmem_init. Off by default; the stock span is unchanged. */
+-        if (ext_vma_span(g_span_size)) {
++         * guest_vmem_init. Always on Linux and Android: with the stock span
++         * the contiguous window at 0x80000000 found its place taken (seen
++         * with Counter-Strike's 128 MB map). */
++        if (HOLD_WHOLE_WINDOW || ext_vma_span(g_span_size)) {
+             g_span_size = (size_t)1 << 32;
+             g_span_whole_window = 1;
+         }
+diff --git a/src/nv2a/nv2a_mmio_hook.c b/src/nv2a/nv2a_mmio_hook.c
+index b17a036..60373f7 100644
+--- a/src/nv2a/nv2a_mmio_hook.c
++++ b/src/nv2a/nv2a_mmio_hook.c
+@@ -29,7 +29,7 @@ static int g_mmio_decode_fail = 0;
+  * (regardless of whether the MMIO hook is active). Keep its definition
+  * outside the Win32 guard. */
+ 
+-#if defined(_WIN32)
++#if defined(_WIN32) || defined(__linux__)
+ 
+ /* PVIDEO's registers are written by the title's thread through the MMIO
+  * hook and read by the window thread for scanout. */
+@@ -68,6 +68,10 @@ bool nv2a_hook_pvideo_consume(unsigned bank, uint64_t stop_generation)
+     return consumed;
+ }
+ 
++#endif
++
++#if defined(_WIN32)
++
+ /* ============================================================
+  * x86-64 register access helpers
+  * ============================================================ */
+@@ -475,7 +479,68 @@ bool nv2a_hook_handle_vram(uintptr_t fault_addr, uint32_t fault_xbox_va)
+     return false;
+ }
+ 
+-#else /* !_WIN32 -- SIGSEGV-based MMIO trapping deferred to main.c port */
++#elif defined(__linux__)
++
++/* POSIX: only the PVIDEO page is trapped, as on Windows. The access arrives in
++ * the title's SIGSEGV handler and comes here through xbox_PosixMmioFault. */
++#if defined(__aarch64__)
++#include "../platform/mmio_decode_a64.h"
++#else
++#include "../platform/mmio_decode_x86_64.h"
++#endif
++
++static uint64_t pvideo_rd(void *dev, uint32_t off, int size)
++{
++    return nv2a_mmio_read((NV2AState *)dev, NV2A_PVIDEO_MMIO + off, (unsigned)size);
++}
++
++static void pvideo_wr(void *dev, uint32_t off, uint64_t val, int size)
++{
++    nv2a_mmio_write((NV2AState *)dev, NV2A_PVIDEO_MMIO + off, val, (unsigned)size);
++}
++
++void nv2a_hook_init(ptrdiff_t xbox_mem_offset)
++{
++    DWORD old_protect;
++
++    g_mem_offset = xbox_mem_offset;
++    g_nv2a_vram = (uint8_t *)VirtualAlloc(NULL, NV2A_VRAM_SIZE + NV2A_RAMIN_SIZE,
++                                          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
++    if (!g_nv2a_vram) {
++        fprintf(stderr, "[NV2A] no memory for VRAM\n");
++        return;
++    }
++    nv2a_init_standalone(g_nv2a_vram, NV2A_VRAM_SIZE, g_nv2a_vram + NV2A_VRAM_SIZE, NV2A_RAMIN_SIZE);
++    if (!VirtualProtect((void *)((uintptr_t)(NV2A_MMIO_BASE + NV2A_PVIDEO_MMIO) + g_mem_offset),
++                        0x1000, PAGE_NOACCESS, &old_protect))
++        fprintf(stderr, "[NV2A] PVIDEO registers not trapped; the video overlay will not show\n");
++}
++
++int nv2a_hook_handle_mmio_posix(void *ucv, uint32_t va)
++{
++    NV2AState *state = nv2a_get_state();
++    uint32_t off = va - NV2A_MMIO_BASE - NV2A_PVIDEO_MMIO;
++    int ok;
++
++    if (!state || off >= 0x1000u) return 0;
++    AcquireSRWLockExclusive(&g_pvideo_lock);
++#if defined(__aarch64__)
++    ok = mmio_emulate_a64((ucontext_t *)ucv, off, state, pvideo_rd, pvideo_wr);
++#else
++    ok = mmio_emulate_x86_64((ucontext_t *)ucv, off, state, pvideo_rd, pvideo_wr);
++#endif
++    ReleaseSRWLockExclusive(&g_pvideo_lock);
++    return ok;
++}
++
++bool nv2a_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
++                           uint32_t fault_xbox_va, int is_write)
++{ (void)ctx; (void)fault_addr; (void)fault_xbox_va; (void)is_write; return false; }
++
++bool nv2a_hook_handle_vram(uintptr_t fault_addr, uint32_t fault_xbox_va)
++{ (void)fault_addr; (void)fault_xbox_va; return false; }
++
++#else /* other hosts -- SIGSEGV-based MMIO trapping deferred to main.c port */
+ 
+ bool nv2a_hook_pvideo_snapshot(uint32_t regs[0x1000 / 4], uint64_t *stop_generation)
+ { (void)regs; (void)stop_generation; return false; }
+diff --git a/src/platform/host_time.c b/src/platform/host_time.c
+index 06c6205..85fa6b2 100644
+--- a/src/platform/host_time.c
++++ b/src/platform/host_time.c
+@@ -29,6 +29,57 @@
+ #endif
+ #endif
+ 
++#if !defined(_WIN32) && defined(__x86_64__) && defined(__linux__)
++#include <cpuid.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <x86intrin.h>
++
++static uint64_t s_fc_tsc0, s_fc_ns0, s_fc_mult;   /* ns = ns0 + ((tsc - tsc0) * mult >> 32) */
++static int s_fc_on;
++static pthread_once_t s_fc_once = PTHREAD_ONCE_INIT;
++
++static uint64_t mono_ns(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++static void fast_clock_init(void)
++{
++    const char *env = getenv("RECOMP_FAST_CLOCK");
++    unsigned a, b, c, d;
++    char src[32] = "";
++    FILE *f;
++    uint64_t t0, n0, t1, n1;
++    struct timespec nap = { 0, 100000000 };
++
++    if (env && env[0] == '0') return;
++    /* invariant TSC: CPUID 0x80000007 EDX bit 8 */
++    if (!__get_cpuid(0x80000007, &a, &b, &c, &d) || !(d & (1u << 8))) return;
++    f = fopen("/sys/devices/system/clocksource/clocksource0/current_clocksource", "r");
++    if (f) { if (!fgets(src, sizeof src, f)) src[0] = 0; fclose(f); }
++    if (!strncmp(src, "tsc", 3) && !(env && env[0] == '1')) return;   /* the kernel's clock is already fast */
++    n0 = mono_ns(); t0 = __rdtsc();
++    nanosleep(&nap, NULL);
++    n1 = mono_ns(); t1 = __rdtsc();
++    if (t1 <= t0 || n1 <= n0) return;
++    s_fc_mult = (uint64_t)(((unsigned __int128)(n1 - n0) << 32) / (t1 - t0));
++    s_fc_tsc0 = t1; s_fc_ns0 = n1;
++    s_fc_on = 1;
++    fprintf(stderr, "[TIME] kernel clock source \"%.*s\": reading the TSC instead (%.0f MHz)\n",
++            (int)strcspn(src, "\n"), src, (double)(t1 - t0) * 1000.0 / (double)(n1 - n0));
++}
++
++static int fast_clock_on(void)
++{
++    pthread_once(&s_fc_once, fast_clock_init);
++    return s_fc_on;
++}
++#endif
++
+ uint64_t xbox_HostNowNs(void)
+ {
+ #ifdef _WIN32
+@@ -44,6 +95,20 @@ uint64_t xbox_HostNowNs(void)
+            + (uint64_t)(t.QuadPart % freq.QuadPart) * 1000000000ull
+              / (uint64_t)freq.QuadPart;
+ #else
++#if defined(__x86_64__) && defined(__linux__)
++    /* When Linux has dropped the TSC as its clock source (it marks it unstable
++     * and falls back to HPET or acpi_pm), every clock_gettime is a system call
++     * that reads the HPET: 1.5 us instead of 20 ns. The game reads the clock
++     * millions of times, and on an Unraid server (Ryzen 5 3400G, HPET) it ran
++     * at 20 fps and missed the dedicated server's menu presses (2026-12-08).
++     * With an invariant TSC the counter itself is still good: read it and
++     * scale, calibrated against CLOCK_MONOTONIC once. RECOMP_FAST_CLOCK=0 turns it
++     * off, =1 uses it even when the kernel uses the TSC. */
++    if (fast_clock_on()) {
++        uint64_t d = __rdtsc() - s_fc_tsc0;
++        return s_fc_ns0 + (uint64_t)(((unsigned __int128)d * s_fc_mult) >> 32);
++    }
++#endif
+     struct timespec ts;
+ 
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+diff --git a/src/platform/mmio_decode_x86_64.h b/src/platform/mmio_decode_x86_64.h
+index 1f9836e..da131b1 100644
+--- a/src/platform/mmio_decode_x86_64.h
++++ b/src/platform/mmio_decode_x86_64.h
+@@ -203,6 +203,51 @@ static inline uint64_t mmio_x86_imm(const uint8_t *p, int size, int *len)
+                                       | ((uint32_t)p[3] << 24));
+ }
+ 
++/* The ALU forms against a device register: ADD OR AND SUB XOR CMP TEST.
++ * `alu` is the x86 group index (0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp),
++ * or 8 for TEST. The host CPU runs the same instruction on the values, so
++ * the flags a following branch reads are exactly the guest's: the
++ * recompiled code fuses a compare of a status register with its jump.
++ * Returns 0 for ADC/SBB (they need the incoming carry; not seen yet). */
++#define MMIO_X86_ALU_FLAGS 0x8D5ULL             /* CF PF AF ZF SF OF */
++
++#define MMIO_X86_ALU_ONE(mn, T, x, y, f) \
++    __asm__ volatile(mn " %2, %0\n\tpushfq\n\tpopq %1" \
++                     : "+r"(x), "=r"(f) : "r"(y) : "cc")
++
++#define MMIO_X86_ALU_SIZE(mn, a, b, size, res, f) do {                      \
++    if ((size) == 1) { uint8_t  x_ = (uint8_t)(a),  y_ = (uint8_t)(b);       \
++        MMIO_X86_ALU_ONE(mn "b", uint8_t, x_, y_, f);  (res) = x_; }          \
++    else if ((size) == 2) { uint16_t x_ = (uint16_t)(a), y_ = (uint16_t)(b); \
++        MMIO_X86_ALU_ONE(mn "w", uint16_t, x_, y_, f); (res) = x_; }          \
++    else if ((size) == 4) { uint32_t x_ = (uint32_t)(a), y_ = (uint32_t)(b); \
++        MMIO_X86_ALU_ONE(mn "l", uint32_t, x_, y_, f); (res) = x_; }          \
++    else { uint64_t x_ = (a), y_ = (b);                                       \
++        MMIO_X86_ALU_ONE(mn "q", uint64_t, x_, y_, f); (res) = x_; }          \
++} while (0)
++
++static inline int mmio_x86_alu(mmio_ctx_t *uc, int alu, uint64_t a, uint64_t b,
++                               int size, uint64_t *res)
++{
++    uint64_t f = 0, r = 0;
++
++    switch (alu) {
++    case 0: MMIO_X86_ALU_SIZE("add", a, b, size, r, f); break;
++    case 1: MMIO_X86_ALU_SIZE("or",  a, b, size, r, f); break;
++    case 4:
++    case 8: MMIO_X86_ALU_SIZE("and", a, b, size, r, f); break;
++    case 5:
++    case 7: MMIO_X86_ALU_SIZE("sub", a, b, size, r, f); break;
++    case 6: MMIO_X86_ALU_SIZE("xor", a, b, size, r, f); break;
++    default: return 0;
++    }
++    uc->uc_mcontext.gregs[REG_EFL] =
++        (greg_t)(((uint64_t)uc->uc_mcontext.gregs[REG_EFL] & ~MMIO_X86_ALU_FLAGS)
++                 | (f & MMIO_X86_ALU_FLAGS));
++    *res = r;
++    return 1;
++}
++
+ /* One-shot diagnostic: one line per unique opcode prefix, not per fault. A
+  * title can take thousands of faults on a form that is not decoded, and a
+  * line per fault both floods the log and hides the other forms. */
+@@ -442,6 +487,78 @@ static inline int mmio_emulate_x86_64(mmio_ctx_t *uc, uint32_t off, void *dev,
+         }
+         goto undecoded;
+ 
++    /* ALU r, r/m (the device is the source) and ALU r/m, r (the device is
++     * the destination, a read-modify-write), 8-bit and full width, for
++     * ADD OR AND SUB XOR CMP; TEST r/m, r. */
++    case 0x00: case 0x01: case 0x02: case 0x03:
++    case 0x08: case 0x09: case 0x0A: case 0x0B:
++    case 0x20: case 0x21: case 0x22: case 0x23:
++    case 0x28: case 0x29: case 0x2A: case 0x2B:
++    case 0x30: case 0x31: case 0x32: case 0x33:
++    case 0x38: case 0x39: case 0x3A: case 0x3B:
++    case 0x84: case 0x85: {
++        int alu = op[0] >= 0x84 ? 8 : (op[0] >> 3) & 7;
++        int to_reg = op[0] < 0x84 && (op[0] & 2);
++        uint64_t m, r, res;
++
++        if (!(op[0] & 1))
++            size = 1;
++        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b,
++                              &mod, &reg, &rm, &rip_rel);
++        if (mod == 3)
++            goto undecoded;
++        m = rd(dev, off, size) & mmio_x86_size_mask(size);
++        r = mmio_x86_read_operand_reg(uc, reg, size, has_rex);
++        if (to_reg) {
++            if (!mmio_x86_alu(uc, alu, r, m, size, &res))
++                goto undecoded;
++            if (alu != 7)
++                mmio_x86_write_operand_reg(uc, reg, res, size, has_rex);
++        } else {
++            if (!mmio_x86_alu(uc, alu, m, r, size, &res))
++                goto undecoded;
++            if (alu != 7 && alu != 8)
++                wr(dev, off, res & mmio_x86_size_mask(size), size);
++        }
++        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen);
++        return 1;
++    }
++
++    /* ALU r/m, imm: 80 (imm8), 81 (imm16/32), 83 (imm8 sign-extended);
++     * TEST r/m, imm: F6 /0, F7 /0. */
++    case 0x80: case 0x81: case 0x83:
++    case 0xF6: case 0xF7: {
++        int alu, isize;
++        uint64_t m, res;
++
++        if (op[0] == 0x80 || op[0] == 0xF6)
++            size = 1;
++        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b,
++                              &mod, &reg, &rm, &rip_rel);
++        if (mod == 3)
++            goto undecoded;
++        if (op[0] >= 0xF6) {
++            if ((reg & 7) != 0)                 /* only TEST in that group */
++                goto undecoded;
++            alu = 8;
++        } else {
++            alu = reg & 7;
++        }
++        if (op[0] == 0x83) {
++            imm = (uint64_t)(int64_t)(int8_t)op[1 + mlen];
++            isize = 1;
++        } else {
++            imm = mmio_x86_imm(op + 1 + mlen, size, &isize);
++        }
++        m = rd(dev, off, size) & mmio_x86_size_mask(size);
++        if (!mmio_x86_alu(uc, alu, m, imm, size, &res))
++            goto undecoded;
++        if (alu != 7 && alu != 8)
++            wr(dev, off, res & mmio_x86_size_mask(size), size);
++        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen + isize);
++        return 1;
++    }
++
+     default:
+         goto undecoded;
+     }
+diff --git a/src/platform/recomp_exit_hook.c b/src/platform/recomp_exit_hook.c
+index fe0dc8d..6df4fb5 100644
+--- a/src/platform/recomp_exit_hook.c
++++ b/src/platform/recomp_exit_hook.c
+@@ -1,5 +1,5 @@
+ /*
+- * recomp_exit_hook.c - the hook a window runs before ExitProcess
++ * recomp_exit_hook.c - hooks run before ExitProcess
+  * (recomp_exit_hook.h).
+  */
+ #include "recomp_exit_hook.h"
+@@ -9,15 +9,41 @@
+ /* Set by whichever thread notes the first miss, read by the window thread:
+  * an aligned pointer store, so the reader sees the old or the new hook. */
+ static recomp_exit_hook_fn volatile s_hook;
++#define RECOMP_EXIT_HOOK_MAX 8
++static recomp_exit_hook_fn s_additional[RECOMP_EXIT_HOOK_MAX];
+ 
+ void recomp_exit_hook_set(recomp_exit_hook_fn fn)
+ {
+     s_hook = fn;
+ }
+ 
++int recomp_exit_hook_add(recomp_exit_hook_fn fn)
++{
++    size_t i;
++
++    if (fn == NULL)
++        return 0;
++    for (i = 0; i < RECOMP_EXIT_HOOK_MAX; ++i) {
++        if (s_additional[i] == fn)
++            return 1;
++        if (s_additional[i] == NULL) {
++            s_additional[i] = fn;
++            return 1;
++        }
++    }
++    return 0;
++}
++
+ void recomp_exit_hook_run(const char *why)
+ {
+     recomp_exit_hook_fn fn = s_hook;
++    size_t i;
++
+     if (fn != NULL)
+         fn(why);
++    for (i = 0; i < RECOMP_EXIT_HOOK_MAX; ++i) {
++        fn = s_additional[i];
++        if (fn != NULL)
++            fn(why);
++    }
+ }
+diff --git a/src/platform/recomp_exit_hook.h b/src/platform/recomp_exit_hook.h
+index 437c6a0..b98d561 100644
+--- a/src/platform/recomp_exit_hook.h
++++ b/src/platform/recomp_exit_hook.h
+@@ -1,11 +1,11 @@
+ /*
+- * recomp_exit_hook.h - work that must run when a window ends the process.
++ * recomp_exit_hook.h - work that must run before ExitProcess.
+  *
+  * The Win32 windows end the run with ExitProcess, which skips atexit. The
+  * kernel's exit-time reports (the missing-file summary) register here, and
+- * each window calls recomp_exit_hook_run before ExitProcess. It lives in the
+- * platform layer because the D3D library is linked without the kernel in
+- * its standalone tests, so it cannot call the kernel by name.
++ * each window and the firmware-exit bridge call recomp_exit_hook_run before
++ * ExitProcess. It lives in the platform layer because the D3D library is
++ * linked without the kernel in its standalone tests.
+  */
+ #ifndef RECOMP_EXIT_HOOK_H
+ #define RECOMP_EXIT_HOOK_H
+@@ -19,7 +19,11 @@ typedef void (*recomp_exit_hook_fn)(const char *why);
+ /* One hook; a second call replaces the first. Any thread. */
+ void recomp_exit_hook_set(recomp_exit_hook_fn fn);
+ 
+-/* Calls the hook, if one is set, with why ("window"). */
++/* Add an independent hook without replacing the primary hook. Returns zero
++ * when the bounded registry is full. Register during startup. */
++int recomp_exit_hook_add(recomp_exit_hook_fn fn);
++
++/* Calls the registered hooks with why ("window", "firmware", or "shutdown"). */
+ void recomp_exit_hook_run(const char *why);
+ 
+ #ifdef __cplusplus
+diff --git a/src/platform/win32_compat.c b/src/platform/win32_compat.c
+index deeb2c2..f2b13a5 100644
+--- a/src/platform/win32_compat.c
++++ b/src/platform/win32_compat.c
+@@ -50,36 +50,6 @@ static __thread DWORD t_last_error = 0;
+ DWORD GetLastError(void)            { return t_last_error; }
+ VOID  SetLastError(DWORD code)      { t_last_error = code; }
+ 
+-/* ===================================================================== */
+-/* Interlocked atomics                                                   */
+-/* ===================================================================== */
+-
+-LONG InterlockedIncrement(volatile LONG *p)        { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
+-LONG InterlockedDecrement(volatile LONG *p)        { return __atomic_sub_fetch(p, 1, __ATOMIC_SEQ_CST); }
+-LONG InterlockedExchange(volatile LONG *p, LONG v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+-LONG InterlockedExchangeAdd(volatile LONG *p, LONG v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
+-
+-LONG InterlockedAnd(volatile LONG *p, LONG v)      { return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST); }
+-LONG InterlockedOr(volatile LONG *p, LONG v)       { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
+-
+-LONG InterlockedCompareExchange(volatile LONG *p, LONG xchg, LONG cmp)
+-{
+-    __atomic_compare_exchange_n(p, &cmp, xchg, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+-    return cmp;
+-}
+-
+-LONGLONG InterlockedCompareExchange64(volatile LONGLONG *p, LONGLONG xchg, LONGLONG cmp)
+-{
+-    __atomic_compare_exchange_n(p, &cmp, xchg, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+-    return cmp;
+-}
+-
+-PVOID InterlockedCompareExchangePointer(PVOID volatile *p, PVOID xchg, PVOID cmp)
+-{
+-    __atomic_compare_exchange_n(p, &cmp, xchg, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+-    return cmp;
+-}
+-
+ /* ===================================================================== */
+ /* Critical sections (recursive pthread mutex)                           */
+ /* ===================================================================== */
+@@ -546,6 +516,10 @@ static void obj_release(w32_object *o)
+         free(o->file_path);
+     } else if (o->kind == K_FILEMAP) {
+         if (o->fd >= 0) close(o->fd);
++    } else if (o->kind == K_THREAD) {
++        /* Nothing joins these threads, so let the system take the stack back
++         * once the thread has ended and its last handle is closed. */
++        if (o->thread_joinable) pthread_detach(o->thread);
+     } else if (o->kind == K_WAITABLE_TIMER) {
+         /* Waitable timers: no special cleanup needed */
+     }
+@@ -1054,7 +1028,11 @@ static void *thread_trampoline(void *arg)
+         for (i = 0; i < (int)(8 * sizeof s_process_mask) && i < CPU_SETSIZE; i++)
+             if (s_process_mask & ((DWORD_PTR)1 << i))
+                 CPU_SET(i, &set);
++#if defined(__ANDROID__)
++        sched_setaffinity(0, sizeof set, &set);      /* bionic has no pthread_*affinity_np: this thread */
++#else
+         pthread_setaffinity_np(pthread_self(), sizeof set, &set);
++#endif
+     }
+ #endif
+ 
+@@ -1171,7 +1149,9 @@ BOOL TerminateThread(HANDLE h, DWORD exitCode)
+ {
+     w32_object *o = obj_from_handle(h);
+     if (!o || o->kind != K_THREAD) return FALSE;
++#if !defined(__ANDROID__)                           /* bionic has no pthread_cancel: the thread is only marked ended */
+     pthread_cancel(o->thread);
++#endif
+     pthread_mutex_lock(&o->lock);
+     o->exit_code = exitCode;
+     o->exited    = 1;
+@@ -1207,6 +1187,10 @@ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask)
+         DWORD_PTR prev = 0;
+         cpu_set_t set;
+         int i;
++#if defined(__ANDROID__)
++#define pthread_getaffinity_np(t, n, s) sched_getaffinity(pthread_gettid_np(t), (n), (s))
++#define pthread_setaffinity_np(t, n, s) sched_setaffinity(pthread_gettid_np(t), (n), (s))
++#endif
+         if (pthread_getaffinity_np(th, sizeof set, &set) == 0)
+             for (i = 0; i < (int)(8 * sizeof prev) && i < CPU_SETSIZE; i++)
+                 if (CPU_ISSET(i, &set))
+@@ -1549,7 +1533,11 @@ LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD allocationType, DWORD pro
+     /* MEM_COMMIT on a region already reserved by a prior VirtualAlloc:
+      * just adjust protection. */
+     if ((allocationType & MEM_COMMIT) && !(allocationType & MEM_RESERVE) && address) {
+-        if (mprotect(address, size, prot) == 0)
++        /* Whole pages, as Win32 commits them (see VirtualProtect). */
++        uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
++        uintptr_t lo = (uintptr_t)address & ~(pg - 1);
++        uintptr_t hi = ((uintptr_t)address + size + pg - 1) & ~(pg - 1);
++        if (mprotect((void *)lo, hi - lo, prot) == 0)
+             return address;
+         /* fall through to a fresh mapping */
+     }
+@@ -1599,15 +1587,30 @@ BOOL VirtualFree(LPVOID address, SIZE_T size, DWORD freeType)
+         if (size == 0) return FALSE;
+         return munmap(address, size) == 0;
+     }
+-    if (freeType & MEM_DECOMMIT)
+-        return mprotect(address, size, PROT_NONE) == 0;
++    if (freeType & MEM_DECOMMIT) {
++        uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
++        uintptr_t lo = (uintptr_t)address & ~(pg - 1);
++        uintptr_t hi = ((uintptr_t)address + size + pg - 1) & ~(pg - 1);
++        return mprotect((void *)lo, hi - lo, PROT_NONE) == 0;
++    }
+     return TRUE;
+ }
+ 
+ BOOL VirtualProtect(LPVOID address, SIZE_T size, DWORD newProtect, PDWORD oldProtect)
+ {
++    /* Win32 applies the change to every page the range touches: the address
++     * is rounded down and the end up. mprotect wants a page-aligned start and
++     * fails EINVAL otherwise, which left the pages as they were. Halo 2 opens
++     * part of a read-only pool with MmSetAddressProtect(0x8006E3C0, ...) and
++     * then writes there; with the call refused, the first write faulted. */
++    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
++    uintptr_t lo = (uintptr_t)address & ~(page - 1);
++    uintptr_t hi = ((uintptr_t)address + size + page - 1) & ~(page - 1);
++
+     if (oldProtect) *oldProtect = PAGE_READWRITE;
+-    return mprotect(address, size, prot_from_page(newProtect)) == 0;
++    if (size == 0)
++        hi = lo + page;
++    return mprotect((void *)lo, hi - lo, prot_from_page(newProtect)) == 0;
+ }
+ 
+ /* ===================================================================== */
+@@ -1656,20 +1659,32 @@ VOID GetLocalTime(LPSYSTEMTIME st)
+     fill_systemtime(st, &tm, ts.tv_nsec);
+ }
+ 
++uint64_t xbox_HostNowNs(void);   /* host_time.c: CLOCK_MONOTONIC, or the TSC when the kernel's clock is slow */
++
++/* Milliseconds since this process started, plus an hour, not since the PC started. Code written against Windows
++ * starts its timers at 0 and tests (LONG)(now - t) > 0; past 24.8 days of uptime that is negative and the timer
++ * never comes due. A server on an Unraid box up 33 days never pressed a button (2026-12-08). The hour keeps
++ * "t = 0 means long ago" true from the first frame, as on a freshly started PC. */
+ ULONGLONG GetTickCount64(void)
+ {
+-    struct timespec ts;
+-    clock_gettime(CLOCK_MONOTONIC, &ts);
+-    return (ULONGLONG)ts.tv_sec * 1000ULL + (ULONGLONG)ts.tv_nsec / 1000000ULL;
++    static ULONGLONG base;
++    ULONGLONG ms = (ULONGLONG)(xbox_HostNowNs() / 1000000ULL);
++    ULONGLONG b = __atomic_load_n(&base, __ATOMIC_RELAXED);
++    if (!b) {
++        ULONGLONG want = ms - 3600000ULL + 1;          /* never 0 */
++        if (!__atomic_compare_exchange_n(&base, &b, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++            ;                                          /* another thread set it: b holds its value */
++        else
++            b = want;
++    }
++    return ms - b + 1;
+ }
+ 
+ DWORD GetTickCount(void) { return (DWORD)GetTickCount64(); }
+ 
+ BOOL QueryPerformanceCounter(PLARGE_INTEGER count)
+ {
+-    struct timespec ts;
+-    clock_gettime(CLOCK_MONOTONIC, &ts);
+-    count->QuadPart = (LONGLONG)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++    count->QuadPart = (LONGLONG)xbox_HostNowNs();
+     return TRUE;
+ }
+ 
+@@ -1728,6 +1743,9 @@ VOID SecureZeroMemory(PVOID ptr, SIZE_T cnt)
+ {
+ #if defined(__APPLE__)
+     memset_s(ptr, cnt, 0, cnt);
++#elif defined(__ANDROID__)
++    volatile unsigned char *p = (volatile unsigned char *)ptr;
++    while (cnt--) *p++ = 0;
+ #else
+     explicit_bzero(ptr, cnt);
+ #endif
+@@ -2128,6 +2146,34 @@ LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow
+     return p;
+ }
+ 
++/* POSIX only, for the memory layout: map a view (or zeroed private memory, mapping NULL) over a range the
++ * caller already holds as its own reservation, in one mmap(MAP_FIXED). Freeing the slice first and mapping
++ * with MAP_FIXED_NOREPLACE left a gap another thread's mmap could take (the Moto G Stylus's driver threads
++ * did, about one start in two: "Mirror N: FAILED", then a fault in that mirror). MAP_FIXED replaces only
++ * what is there, and the caller guarantees that is its own reservation. */
++LPVOID xbox_MapOverReserved(HANDLE mapping, SIZE_T count, LPVOID baseAddr)
++{
++#if defined(__APPLE__)
++    if (mapping) return MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, count, baseAddr);
++    return VirtualAlloc(baseAddr, count, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++#else
++    void *p;
++    if (mapping) {
++        w32_object *o = obj_from_handle(mapping);
++        if (!o || o->kind != K_FILEMAP) { SetLastError(ERROR_INVALID_HANDLE); return NULL; }
++        p = mmap(baseAddr, count, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, o->fd, 0);
++    } else {
++        p = mmap(baseAddr, count, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
++    }
++    if (p == MAP_FAILED || p != baseAddr) {
++        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
++        return NULL;
++    }
++    view_register(p, count);
++    return p;
++#endif
++}
++
+ LPVOID MapViewOfFile(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow, SIZE_T count)
+ {
+     return MapViewOfFileEx(mapping, access, offHigh, offLow, count, NULL);
+diff --git a/src/platform/win32_compat.h b/src/platform/win32_compat.h
+index 2b7859c..ecd2be9 100644
+--- a/src/platform/win32_compat.h
++++ b/src/platform/win32_compat.h
+@@ -84,16 +84,30 @@ typedef BOOL  (WINAPI *PINIT_ONCE_FN)(PINIT_ONCE InitOnce, PVOID Parameter, PVOI
+ DWORD GetLastError(void);
+ VOID  SetLastError(DWORD dwErrCode);
+ 
+-/* ---- Interlocked atomics ---------------------------------------------- */
+-LONG InterlockedIncrement(volatile LONG *Addend);
+-LONG InterlockedDecrement(volatile LONG *Addend);
+-LONG InterlockedExchange(volatile LONG *Target, LONG Value);
+-LONG InterlockedExchangeAdd(volatile LONG *Addend, LONG Value);
+-LONG InterlockedAnd(volatile LONG *Destination, LONG Value);
+-LONG InterlockedOr(volatile LONG *Destination, LONG Value);
+-LONG InterlockedCompareExchange(volatile LONG *Dest, LONG Exchange, LONG Comparand);
+-LONGLONG InterlockedCompareExchange64(volatile LONGLONG *Dest, LONGLONG Exchange, LONGLONG Comparand);
+-PVOID InterlockedCompareExchangePointer(PVOID volatile *Dest, PVOID Exchange, PVOID Comparand);
++/* ---- Interlocked atomics ----------------------------------------------
++ * In the header: each is one or two instructions, and the render thread makes
++ * thousands of these calls a frame. */
++static inline LONG InterlockedIncrement(volatile LONG *p) { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
++static inline LONG InterlockedDecrement(volatile LONG *p) { return __atomic_sub_fetch(p, 1, __ATOMIC_SEQ_CST); }
++static inline LONG InterlockedExchange(volatile LONG *p, LONG v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
++static inline LONG InterlockedExchangeAdd(volatile LONG *p, LONG v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
++static inline LONG InterlockedAnd(volatile LONG *p, LONG v) { return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST); }
++static inline LONG InterlockedOr(volatile LONG *p, LONG v) { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
++static inline LONG InterlockedCompareExchange(volatile LONG *p, LONG xchg, LONG cmp)
++{
++    __atomic_compare_exchange_n(p, &cmp, xchg, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++    return cmp;
++}
++static inline LONGLONG InterlockedCompareExchange64(volatile LONGLONG *p, LONGLONG xchg, LONGLONG cmp)
++{
++    __atomic_compare_exchange_n(p, &cmp, xchg, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++    return cmp;
++}
++static inline PVOID InterlockedCompareExchangePointer(PVOID volatile *p, PVOID xchg, PVOID cmp)
++{
++    __atomic_compare_exchange_n(p, &cmp, xchg, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++    return cmp;
++}
+ 
+ /* ---- Critical sections ------------------------------------------------- */
+ VOID InitializeCriticalSection(LPCRITICAL_SECTION cs);
+-- 
+2.56.1.windows.1
+

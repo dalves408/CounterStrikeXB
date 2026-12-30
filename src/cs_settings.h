@@ -21,16 +21,20 @@
  *   msaa              1, 2, 4, 8 samples
  *   anisotropy        1, 2, 4, 8, 16
  *   hires_textures    0/1       use the BC7 texture pack when one is installed (default 1)
+ *   renderer          vulkan (default), d3d11   what draws the game on Windows. Read at start: a change applies the next
+ *                               start. Vulkan hands over to Direct3D 11 by itself where it cannot run (cs_render.c).
  * [input]:
  *   mouse_aim         0/1       the mouse aims (the right stick) and its buttons press the
  *                               triggers (default 0). Xbox Live refuses to sign in while it is
  *                               on, and an Xbox Live match never reads the mouse.
  *   mouse_sensitivity 50..300   percent (default 100)
  *   mouse_invert      0/1       invert vertical mouse aim
- *   other_controllers 0, 1, 2   PlayStation, Switch Pro and other pads through SDL3: 0 Xbox
- *                               controllers only, 1 auto (default: a pad Steam Input or
- *                               DS4Windows also shows as an Xbox one is seen once, as that one),
- *                               2 every pad. Read at start: a change applies the next start.
+ *   other_controllers 1, 2      every controller comes through SDL3: 1 auto (default: a pad Steam
+ *                               Input or DS4Windows also shows as an Xbox one is seen once, as
+ *                               that one), 2 every pad. 0, from before 1.0.8, counts as 1. Read at start: a change applies the next start.
+ *   voice_chat        0, 1, 2   the microphone in system link and Xbox Live matches: 0 off (default;
+ *                               it is not opened), 1 always on, 2 push to talk (its key is in
+ *                               keymap.ini, [voice] talk). The others are heard either way.
  * %LOCALAPPDATA%\CounterStrikeXB\keymap.ini, [keys]: the keyboard, one line
  * per Xbox control in the toolkit's names (src/input/input_map.h), read by the
  * toolkit at start through RECOMP_KEYMAP.
@@ -39,6 +43,8 @@
  */
 #ifndef CS_SETTINGS_H
 #define CS_SETTINGS_H
+
+enum { CS_RENDER_VULKAN, CS_RENDER_D3D11, CS_RENDERERS };
 
 typedef struct {
     int scale_x2;     /* twice the render scale: 2, 4, 6, 8, 9, 10 (4.5x is 9) */
@@ -53,7 +59,9 @@ typedef struct {
     int mouse_aim;    /* 0/1 ([input]) */
     int mouse_sens;   /* percent: 50, 75, 100, 150, 200, 300 */
     int mouse_invert; /* 0/1 */
-    int other_pads;   /* 0 Xbox only, 1 auto, 2 all ([input] other_controllers) */
+    int other_pads;   /* 1 auto, 2 all ([input] other_controllers) */
+    int renderer;     /* CS_RENDER_... ([display] renderer) */
+    int voice;        /* the microphone: 0 off, 1 always on, 2 push to talk ([input] voice_chat) */
 } CsSettings;
 
 /* The choices each option offers, in menu order, and their names. */
@@ -68,6 +76,8 @@ extern const int CS_SET_ANISO_N[CS_SET_ANISOS];       /* 1, 2, 4, 8, 16 */
 extern const int CS_SET_SCALE_X2[CS_SET_SCALES];      /* 2, 4, 6, 8, 9, 10 */
 extern const int CS_SET_SENS_PCT[CS_SET_SENSES];      /* 50, 75, 100, 150, 200, 300 */
 extern const char *const CS_SET_SENS_TEXT[CS_SET_SENSES];
+extern const char *const CS_SET_VOICE_TEXT[3];
+extern const char *const CS_SET_RENDER_TEXT[CS_RENDERERS];
 extern const char *const CS_SET_SCALE_TEXT[CS_SET_SCALES];
 extern const char *const CS_SET_RATE_TEXT[CS_SET_RATES];
 extern const char *const CS_SET_MSAA_TEXT[CS_SET_MSAAS];

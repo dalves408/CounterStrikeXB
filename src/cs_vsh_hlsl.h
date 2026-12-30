@@ -9,5 +9,8 @@
  * reads, packed in that order per vertex. Returns the length, or 0 if buf is
  * too small. See cs_vsh_hlsl.c. */
 size_t cs_vsh_to_hlsl(const uint32_t (*prog)[4], uint32_t count, uint32_t mask, char *buf, size_t n);
+/* The same with the inputs as vertex attributes ATTR0, ATTR1, ... (the Vulkan renderer: phones fetch those far more
+ * cheaply than a buffer read by hand). */
+size_t cs_vsh_to_hlsl_attr(const uint32_t (*prog)[4], uint32_t count, uint32_t mask, char *buf, size_t n);
 
 #endif

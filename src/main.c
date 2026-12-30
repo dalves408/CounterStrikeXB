@@ -48,6 +48,7 @@
 #include "cs_overlay.h"
 #include "cs_mouse.h"
 #include "cs_wide.h"
+#include "cs_voice.h"
 #include "cs_keys.h"
 #include "cs_diag.h"
 #include "cs_frame.h"
@@ -451,6 +452,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      * before the window and the keyboard read theirs; then the ESC/F1 menus. */
     cs_keys_startup();        /* keymap.ini with the PC-style defaults, the first time (src/cs_keys.c) */
     cs_settings_startup();
+    cs_voice_startup();       /* the Communicator, before the USB model (src/cs_voice.c) */
+    cs_voice_apply();
     cs_content_install();     /* Office and Inferno, the downloadable maps (src/cs_content.c) */
     cs_overlay_init();
     printf("Loading XBE...\n");

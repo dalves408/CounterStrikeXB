@@ -1,0 +1,754 @@
+From 38ff6dee9e958327b4b4068b8b62c769835d7933 Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH 52/57] input: every controller through SDL3, on Windows and
+ POSIX; XInput is not linked
+
+---
+ src/input/CMakeLists.txt                      |  18 +-
+ src/input/keyboard_sdl.c                      |  24 ++-
+ src/input/keyboard_sdl.h                      |  18 ++
+ src/input/sdl3_pads.c                         | 187 ++++++++----------
+ src/input/sdl3_pads.h                         |  23 ++-
+ src/input/xinput_device.c                     |  55 ++----
+ src/input/xinput_xbox.h                       |   5 +-
+ tests/input_xinput_imports/CMakeLists.txt     |  26 ---
+ .../input_xinput_imports/check_imports.cmake  |  21 --
+ tests/input_xinput_imports/probe.c            |  17 --
+ 10 files changed, 159 insertions(+), 235 deletions(-)
+ delete mode 100644 tests/input_xinput_imports/CMakeLists.txt
+ delete mode 100644 tests/input_xinput_imports/check_imports.cmake
+ delete mode 100644 tests/input_xinput_imports/probe.c
+
+diff --git a/src/input/CMakeLists.txt b/src/input/CMakeLists.txt
+index 54b63d7..8e21657 100644
+--- a/src/input/CMakeLists.txt
++++ b/src/input/CMakeLists.txt
+@@ -15,18 +15,10 @@ target_link_libraries(xbox_input PUBLIC xbox_input_map)
+ if(WIN32)
+     # Mouse+keyboard pad (RECOMP_MKB) reads Win32 raw input.
+     target_sources(xbox_input PRIVATE mkb_input.c)
+-    # mingw-w64's libxinput.a imports XINPUT1_3.dll, the DirectX June 2010
+-    # redistributable: stock Windows 10/11 lacks it and the exe dies with
+-    # 0xC0000135 before main. Proton ships it, so only native Windows shows
+-    # this. XINPUT1_4.dll is part of Windows since 8. The Windows SDK's
+-    # xinput.lib already imports 1_4 and the SDK has no xinput1_4.lib, so
+-    # MSVC keeps the plain name. tests/input_xinput_imports checks the result.
+-    target_link_libraries(xbox_input PUBLIC platform
+-        $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>)
+-    # Non-Xbox controllers (DualSense, DualShock 4, Switch Pro, ...) through
+-    # SDL3, beside XInput (sdl3_pads.c). Only SDL3's headers are needed to
+-    # build: SDL3.dll is loaded at run time from beside the program, and
+-    # without it only XInput is read.
++    target_link_libraries(xbox_input PUBLIC platform)
++    # Every controller comes through SDL3 (sdl3_pads.c); XInput is not linked.
++    # Only SDL3's headers are needed to build: SDL3.dll is loaded at run time
++    # from beside the program. Without the headers there are no controllers.
+     set(RECOMP_SDL3_INCLUDE_DIR "" CACHE PATH "SDL3 include directory (the one holding SDL3/SDL.h)")
+     target_sources(xbox_input PRIVATE sdl3_pads.c)
+     if(RECOMP_SDL3_INCLUDE_DIR)
+@@ -36,7 +28,7 @@ if(WIN32)
+ else()
+     find_package(SDL2 REQUIRED)
+     # The SDL window's key and focus events into that table.
+-    target_sources(xbox_input PRIVATE keyboard_sdl.c)
++    target_sources(xbox_input PRIVATE keyboard_sdl.c sdl3_pads.c)
+     target_link_libraries(xbox_input PUBLIC platform SDL2::SDL2)
+ endif()
+ 
+diff --git a/src/input/keyboard_sdl.c b/src/input/keyboard_sdl.c
+index 56cee63..45be581 100644
+--- a/src/input/keyboard_sdl.c
++++ b/src/input/keyboard_sdl.c
+@@ -119,7 +119,11 @@ void xbox_InputSdlInit(void)
+     /* SDL2 starts text input on desktop at init. The game takes no text,
+      * and on macOS text input lets the press-and-hold accent popover take a
+      * held letter (W held to walk would stop walking). */
++#ifdef XBOXRECOMP_SDL3
++    /* SDL3 starts no text input by itself (it is per window there) */
++#else
+     SDL_StopTextInput();
++#endif
+ }
+ 
+ /* RECOMP_KEY_TRACE: each key-down as it arrives, the first 40, the same
+@@ -146,28 +150,28 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
+         /* Cmd+key is an app shortcut (Cmd-Tab, Cmd-H, Cmd-Q), not a game
+          * key. Cmd itself releases whatever is held, which is what the
+          * shortcut that follows expects; key-ups still apply below. */
+-        if (ev->key.keysym.sym == SDLK_LGUI || ev->key.keysym.sym == SDLK_RGUI) {
++        if (XBR_KEYSYM(ev) == SDLK_LGUI || XBR_KEYSYM(ev) == SDLK_RGUI) {
+             xbox_InputKeysClear();
+             return;
+         }
+-        if (ev->key.keysym.mod & KMOD_GUI)
++        if (XBR_KEYMOD(ev) & KMOD_GUI)
+             return;
+-        vk = xbox_InputSdlKeyToVk(ev->key.keysym.sym);
++        vk = xbox_InputSdlKeyToVk(XBR_KEYSYM(ev));
+         if (vk) {
+             xbox_InputKeySet(vk, 1);
+             trace_down(vk);
+         }
+         /* A Shift, Ctrl or Alt is both keys, the side's and either side's,
+          * as on the Win32 window, so "lshift" and "shift" both bind. */
+-        vk = xbox_InputSdlKeyToSideVk(ev->key.keysym.sym);
++        vk = xbox_InputSdlKeyToSideVk(XBR_KEYSYM(ev));
+         if (vk)
+             xbox_InputKeySet(vk, 1);
+         return;
+     case SDL_KEYUP:
+-        vk = xbox_InputSdlKeyToVk(ev->key.keysym.sym);
++        vk = xbox_InputSdlKeyToVk(XBR_KEYSYM(ev));
+         if (vk)
+             xbox_InputKeySet(vk, 0);
+-        vk = xbox_InputSdlKeyToSideVk(ev->key.keysym.sym);
++        vk = xbox_InputSdlKeyToSideVk(XBR_KEYSYM(ev));
+         if (vk)
+             xbox_InputKeySet(vk, 0);
+         return;
+@@ -180,6 +184,13 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
+         if (vk)
+             xbox_InputKeySet(vk, ev->type == SDL_MOUSEBUTTONDOWN);
+         return;
++#ifdef XBOXRECOMP_SDL3
++    case SDL_EVENT_WINDOW_FOCUS_LOST:
++    case SDL_EVENT_WINDOW_HIDDEN:
++    case SDL_EVENT_WINDOW_MINIMIZED:
++        xbox_InputKeysClear();      /* as SDL2's window events below */
++        return;
++#else
+     case SDL_WINDOWEVENT:
+         /* SDL sends keys only to the focused window, so there is no focus
+          * check on the way in; on the way out a held key would stay held
+@@ -189,5 +200,6 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
+             || ev->window.event == SDL_WINDOWEVENT_MINIMIZED)
+             xbox_InputKeysClear();
+         return;
++#endif
+     }
+ }
+diff --git a/src/input/keyboard_sdl.h b/src/input/keyboard_sdl.h
+index 999c91f..4c7d222 100644
+--- a/src/input/keyboard_sdl.h
++++ b/src/input/keyboard_sdl.h
+@@ -5,7 +5,25 @@
+ #ifndef XBOX_INPUT_KEYBOARD_SDL_H
+ #define XBOX_INPUT_KEYBOARD_SDL_H
+ 
++#ifdef XBOXRECOMP_SDL3
++/* SDL3 (the Linux game): SDL2's names for what keyboard_sdl.c uses; the keycode values are the same */
++#include <SDL3/SDL.h>
++#define SDLK_a SDLK_A
++#define SDLK_z SDLK_Z
++#define SDLK_BACKQUOTE SDLK_GRAVE
++#define SDLK_QUOTE SDLK_APOSTROPHE
++#define KMOD_GUI SDL_KMOD_GUI
++#define SDL_KEYDOWN SDL_EVENT_KEY_DOWN
++#define SDL_KEYUP SDL_EVENT_KEY_UP
++#define SDL_MOUSEBUTTONDOWN SDL_EVENT_MOUSE_BUTTON_DOWN
++#define SDL_MOUSEBUTTONUP SDL_EVENT_MOUSE_BUTTON_UP
++#define XBR_KEYSYM(ev) ((ev)->key.key)
++#define XBR_KEYMOD(ev) ((ev)->key.mod)
++#else
+ #include <SDL.h>
++#define XBR_KEYSYM(ev) ((ev)->key.keysym.sym)
++#define XBR_KEYMOD(ev) ((ev)->key.keysym.mod)
++#endif
+ 
+ #ifdef __cplusplus
+ extern "C" {
+diff --git a/src/input/sdl3_pads.c b/src/input/sdl3_pads.c
+index f99f4f9..45cbb2d 100644
+--- a/src/input/sdl3_pads.c
++++ b/src/input/sdl3_pads.c
+@@ -1,44 +1,40 @@
+ /*
+- * sdl3_pads.c -- controllers XInput does not see (DualSense, DualShock 4,
+- * Switch Pro, 8BitDo, ...), read through SDL3, on Windows.
+- *
+- * Xbox controllers stay on XInput (xinput_device.c): this module skips any
+- * pad SDL reports as an Xbox one, so no pad counts twice. Each other pad gets
+- * a controller port XInput is not using, the lowest free one first, and keeps
+- * it while it stays connected. Its state is handed over as an XINPUT_STATE,
+- * so the rest of the input layer treats it exactly like an Xbox pad.
++ * sdl3_pads.c -- every controller, on every host, read through SDL3: Xbox,
++ * PlayStation, Switch Pro, 8BitDo, ... Each gets the lowest free controller
++ * port and keeps it while it stays connected. Its state is handed over in
++ * XInput's shape (XINPUT_STATE), which the rest of the input layer reads; the
++ * XInput library itself is not used.
+  *
+  * A pad Steam Input or DS4Windows also presents as an Xbox one would count
+- * twice: SDL sees the PlayStation pad, XInput the virtual Xbox pad made from
+- * it. Each SDL pad's button presses are compared with the XInput pads': when
+- * an XInput pad presses the same buttons at the same moments (three in a row,
+- * within 120 ms, hardly ever alone), the SDL pad is that pad's mirror and is
+- * set aside -- the virtual pad, with the player's Steam or DS4Windows layout,
+- * is the one that plays. If that XInput pad goes away (Steam or DS4Windows
+- * closed), the SDL pad comes back.
++ * twice: SDL sees the PlayStation pad and the virtual Xbox pad made from it.
++ * The button presses of each pad that is not an Xbox one are compared with the
++ * Xbox pads': when an Xbox pad presses the same buttons at the same moments
++ * (three in a row, within 120 ms, hardly ever alone), the first is a mirror
++ * and is set aside -- the virtual pad, with the player's Steam or DS4Windows
++ * layout, is the one that plays, on the lower of their two ports. If it goes
++ * away (Steam or DS4Windows closed), the other comes back.
+  *
+- * SDL3.dll is loaded at run time from beside the program (never from the
+- * search path): without it, or with RECOMP_SDL_PADS=0, nothing changes.
+- * RECOMP_SDL_PADS=1 keeps every SDL pad, mirrors included; unset (or "auto")
+- * sets mirrors aside.
+- * SDL is only ever touched from this module's own thread, which polls the
+- * pads at about 250 Hz; readers take a snapshot under a lock.
++ * Windows: SDL3.dll is loaded at run time from beside the program (never from
++ * the search path); without it there are no controllers. Elsewhere the program
++ * is linked with SDL3 (XBOXRECOMP_SDL3). RECOMP_SDL_PADS=0 turns controllers
++ * off, 1 keeps every pad, mirrors included; unset (or "auto") sets mirrors aside.
++ * The pads are polled at about 250 Hz on this module's own thread; readers
++ * take a snapshot under a lock.
+  *
+  * Button positions follow the Xbox layout: the bottom face button is A
+  * (Cross on PlayStation), right B (Circle), left X (Square), top Y
+  * (Triangle). Options/+/Menu is START, Share/Create/- and the touchpad click
+  * are BACK. Rumble goes to the pad's motors when it has them.
+  */
+-#if defined(_WIN32) && defined(RECOMP_SDL3_PADS)
++#include "sdl3_pads.h"
++
++#ifdef SDL3_PADS_ON
+ 
+-#include <windows.h>
+-#include <xinput.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <SDL3/SDL.h>
+ 
+-#include "sdl3_pads.h"
+ 
+ #define MAX_PORTS 4
+ #define MAX_SDL   8
+@@ -47,27 +43,26 @@ typedef struct {
+     SDL_JoystickID id;
+     SDL_Gamepad *pad;
+     int port;                   /* 0-3, or -1 while every port is taken */
++    int xbox;                   /* an Xbox pad, or a virtual one */
+     XINPUT_STATE st;
+     WORD rumble_lo, rumble_hi;  /* asked for */
+     WORD rumble_set_lo, rumble_set_hi;
+     /* Mirror check (see the top of the file). */
+-    int mirror;                 /* the XInput port it mirrors, or -1 */
++    int mirror;                 /* the Xbox pad (index in s_pads) it mirrors, or -1 */
+     WORD prev_buttons;
+-    DWORD edge_at[16];          /* when each button went down, until checked (0: none) */
+-    int match[MAX_PORTS], miss;
++    DWORD edge_at[16];          /* when each button went down: until checked (0: none), or on an Xbox pad the last time */
++    int match[MAX_SDL], miss;
+ } Pad;
+ 
+ #define MIRROR_WINDOW_MS 120
+ #define MIRROR_MATCHES   3
+ static int s_auto = 1;                       /* set mirrors aside (RECOMP_SDL_PADS not "1") */
+-static unsigned s_xi_mask;                   /* XInput ports with a pad (rescan) */
+-static WORD s_xi_prev[MAX_PORTS];
+-static DWORD s_xi_edge[MAX_PORTS][16];       /* when each XInput button last went down */
+ 
+ static CRITICAL_SECTION s_lock;
+ static Pad s_pads[MAX_SDL];
+ static int s_running;
+ 
++#if defined(_WIN32)
+ /* The SDL3 functions used, looked up in SDL3.dll. */
+ static bool (SDLCALL *p_Init)(SDL_InitFlags);
+ static bool (SDLCALL *p_SetHint)(const char *, const char *);
+@@ -112,24 +107,30 @@ static int load_sdl(void)
+ #undef GET
+     return 1;
+ }
++#else
++#define p_Init SDL_Init
++#define p_SetHint SDL_SetHint
++#define p_GetError SDL_GetError
++#define p_GetVersion SDL_GetVersion
++#define p_GetGamepads SDL_GetGamepads
++#define p_OpenGamepad SDL_OpenGamepad
++#define p_CloseGamepad SDL_CloseGamepad
++#define p_GamepadConnected SDL_GamepadConnected
++#define p_GetGamepadType SDL_GetGamepadType
++#define p_GetGamepadName SDL_GetGamepadName
++#define p_GetGamepadButton SDL_GetGamepadButton
++#define p_GetGamepadAxis SDL_GetGamepadAxis
++#define p_UpdateGamepads SDL_UpdateGamepads
++#define p_RumbleGamepad SDL_RumbleGamepad
++#define p_free SDL_free
++static int load_sdl(void) { return 1; }
++#endif
+ 
+ static int is_xbox(SDL_GamepadType t)
+ {
+     return t == SDL_GAMEPAD_TYPE_XBOX360 || t == SDL_GAMEPAD_TYPE_XBOXONE;
+ }
+ 
+-/* The ports XInput has a pad on right now. */
+-static unsigned xinput_ports(void)
+-{
+-    unsigned m = 0;
+-    DWORD i;
+-    for (i = 0; i < MAX_PORTS; i++) {
+-        XINPUT_CAPABILITIES c;
+-        if (XInputGetCapabilities(i, 0, &c) == ERROR_SUCCESS) m |= 1u << i;
+-    }
+-    return m;
+-}
+-
+ static Sint16 clamp_neg(Sint16 v) { return (Sint16)(v == -32768 ? 32767 : -v); }   /* SDL's Y is down */
+ 
+ static void read_pad(Pad *p, XINPUT_STATE *out)
+@@ -166,19 +167,26 @@ static void read_pad(Pad *p, XINPUT_STATE *out)
+     out->Gamepad.sThumbRY = clamp_neg(p_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY));
+ }
+ 
+-/* Open new pads, drop gone ones, and give each a port XInput is not using. */
++/* Open new pads, drop gone ones, and give each the lowest free port. */
+ static void rescan(void)
+ {
+     int n = 0, i, k;
+     SDL_JoystickID *ids = p_GetGamepads(&n);
+-    unsigned xi = xinput_ports(), used;
++    unsigned used = 0;
+     for (i = 0; i < MAX_SDL; i++) {           /* gone */
+         Pad *p = &s_pads[i];
+         if (p->pad && !p_GamepadConnected(p->pad)) {
+-            fprintf(stderr, "  [INPUT] SDL3 controller on port %d disconnected\n", p->port + 1);
++            fprintf(stderr, "  [INPUT] controller %d disconnected\n", p->port + 1);
+             p_CloseGamepad(p->pad);
+             EnterCriticalSection(&s_lock);
+             memset(p, 0, sizeof *p);
++            for (k = 0; k < MAX_SDL; k++) {
++                s_pads[k].match[i] = 0;
++                if (s_pads[k].pad && s_pads[k].mirror == i) {   /* its mirror plays again */
++                    s_pads[k].mirror = -1;
++                    s_pads[k].miss = 0;
++                }
++            }
+             LeaveCriticalSection(&s_lock);
+         }
+     }
+@@ -190,83 +198,61 @@ static void rescan(void)
+         for (i = 0; i < MAX_SDL && s_pads[i].pad; i++) {}
+         if (i == MAX_SDL) break;
+         if (!(g = p_OpenGamepad(ids[k]))) continue;
+-        if (is_xbox(p_GetGamepadType(g))) {    /* XInput has it */
+-            p_CloseGamepad(g);
+-            continue;
+-        }
+         EnterCriticalSection(&s_lock);
+         memset(&s_pads[i], 0, sizeof s_pads[i]);
+         s_pads[i].id = ids[k];
+         s_pads[i].pad = g;
+         s_pads[i].port = -1;
+         s_pads[i].mirror = -1;
++        s_pads[i].xbox = is_xbox(p_GetGamepadType(g));
+         LeaveCriticalSection(&s_lock);
+-        fprintf(stderr, "  [INPUT] SDL3 controller: %s\n", p_GetGamepadName(g) ? p_GetGamepadName(g) : "unnamed");
++        fprintf(stderr, "  [INPUT] controller: %s\n", p_GetGamepadName(g) ? p_GetGamepadName(g) : "unnamed");
+     }
+     if (ids) p_free(ids);
+-    s_xi_mask = xi;
+-    used = xi;                                /* ports: keep, else the lowest free */
+     EnterCriticalSection(&s_lock);
+-    for (i = 0; i < MAX_SDL; i++) {           /* a mirror whose Xbox pad is gone plays again */
+-        Pad *p = &s_pads[i];
+-        if (p->pad && p->mirror >= 0 && !(xi & (1u << p->mirror))) {
+-            fprintf(stderr, "  [INPUT] SDL3 controller: the Xbox controller it mirrored is gone; it plays again\n");
+-            p->mirror = -1;
+-            memset(p->match, 0, sizeof p->match);
+-            p->miss = 0;
+-        }
+-        if (p->pad && p->mirror >= 0) p->port = -1;
+-    }
+-    for (i = 0; i < MAX_SDL; i++) {
+-        Pad *p = &s_pads[i];
+-        if (!p->pad || p->port < 0) continue;
+-        if (used & (1u << p->port)) p->port = -1; else used |= 1u << p->port;
+-    }
++    for (i = 0; i < MAX_SDL; i++)
++        if (s_pads[i].pad && s_pads[i].port >= 0) used |= 1u << s_pads[i].port;
+     for (i = 0; i < MAX_SDL; i++) {
+         Pad *p = &s_pads[i];
+         if (!p->pad || p->port >= 0 || p->mirror >= 0) continue;
+         for (k = 0; k < MAX_PORTS && (used & (1u << k)); k++) {}
+         if (k < MAX_PORTS) {
+             p->port = k; used |= 1u << k;
+-            fprintf(stderr, "  [INPUT] SDL3 controller is controller %d\n", k + 1);
++            fprintf(stderr, "  [INPUT] %s is controller %d\n", p_GetGamepadName(p->pad) ? p_GetGamepadName(p->pad) : "it", k + 1);
+         }
+     }
+     LeaveCriticalSection(&s_lock);
+ }
+ 
+-/* The XInput pads' button presses, for the mirror check. */
+-static void xinput_edges(DWORD now)
++/* When each button of an Xbox pad last went down, for the mirror check. */
++static void xbox_edges(Pad *p, WORD buttons, DWORD now)
+ {
+-    DWORD port;
+-    for (port = 0; port < MAX_PORTS; port++) {
+-        XINPUT_STATE x;
+-        WORD down;
+-        int bit;
+-        if (!(s_xi_mask & (1u << port)) || XInputGetState(port, &x) != ERROR_SUCCESS) continue;
+-        down = (WORD)(x.Gamepad.wButtons & ~s_xi_prev[port]);
+-        s_xi_prev[port] = x.Gamepad.wButtons;
+-        for (bit = 0; bit < 16; bit++) if (down & (1u << bit)) s_xi_edge[port][bit] = now;
+-    }
++    WORD down = (WORD)(buttons & ~p->prev_buttons);
++    int bit;
++    p->prev_buttons = buttons;
++    for (bit = 0; bit < 16; bit++) if (down & (1u << bit)) p->edge_at[bit] = now ? now : 1;
+ }
+ 
+-/* One SDL pad's presses against the XInput pads': each press is checked once
+- * the window has passed, so an XInput press a little later still counts. */
++/* One other pad's presses against the Xbox pads': each press is checked once
++ * the window has passed, so an Xbox press a little later still counts. */
+ static void mirror_check(Pad *p, WORD buttons, DWORD now)
+ {
+     WORD down = (WORD)(buttons & ~p->prev_buttons);
+-    int bit, port;
++    int bit, i, any = 0;
+     p->prev_buttons = buttons;
++    for (i = 0; i < MAX_SDL; i++) any |= s_pads[i].pad && s_pads[i].xbox;
+     if (!s_auto || p->mirror >= 0) return;
++    if (!any) { memset(p->edge_at, 0, sizeof p->edge_at); return; }
+     for (bit = 0; bit < 16; bit++) {
+         if (down & (1u << bit)) p->edge_at[bit] = now ? now : 1;
+         if (!p->edge_at[bit] || now - p->edge_at[bit] < MIRROR_WINDOW_MS) continue;
+         {
+             int hit = 0;
+-            for (port = 0; port < MAX_PORTS; port++) {
+-                DWORD x = s_xi_edge[port][bit];
+-                if ((s_xi_mask & (1u << port)) && x &&
++            for (i = 0; i < MAX_SDL; i++) {
++                DWORD x = s_pads[i].edge_at[bit];
++                if (s_pads[i].pad && s_pads[i].xbox && x &&
+                     (x - p->edge_at[bit] <= MIRROR_WINDOW_MS || p->edge_at[bit] - x <= MIRROR_WINDOW_MS)) {
+-                    p->match[port]++;
++                    p->match[i]++;
+                     hit = 1;
+                 }
+             }
+@@ -274,14 +260,16 @@ static void mirror_check(Pad *p, WORD buttons, DWORD now)
+         }
+         p->edge_at[bit] = 0;
+     }
+-    for (port = 0; port < MAX_PORTS; port++)
+-        if (p->match[port] >= MIRROR_MATCHES && p->match[port] >= 3 * p->miss) {
++    for (i = 0; i < MAX_SDL; i++)
++        if (s_pads[i].pad && s_pads[i].xbox && p->match[i] >= MIRROR_MATCHES && p->match[i] >= 3 * p->miss) {
++            Pad *x = &s_pads[i];
+             EnterCriticalSection(&s_lock);
+-            p->mirror = port;
++            p->mirror = i;
++            if (p->port >= 0 && (x->port < 0 || p->port < x->port)) x->port = p->port;
+             p->port = -1;
+             LeaveCriticalSection(&s_lock);
+-            fprintf(stderr, "  [INPUT] SDL3 controller mirrors Xbox controller %d (Steam Input or DS4Windows): "
+-                    "that one plays, this copy is set aside\n", port + 1);
++            fprintf(stderr, "  [INPUT] a controller is also there as an Xbox one (Steam Input or DS4Windows): "
++                    "that one plays, as controller %d\n", x->port + 1);
+             return;
+         }
+ }
+@@ -294,11 +282,11 @@ static DWORD WINAPI sdl_thread(LPVOID unused)
+     p_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   /* the game's window is not SDL's */
+     p_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
+     if (!p_Init(SDL_INIT_GAMEPAD)) {
+-        fprintf(stderr, "  [INPUT] SDL3 could not start (%s): Xbox controllers only\n", p_GetError());
++        fprintf(stderr, "  [INPUT] SDL3 could not start (%s): no controllers\n", p_GetError());
+         return 0;
+     }
+     v = p_GetVersion();
+-    fprintf(stderr, "  [INPUT] SDL3 %d.%d.%d: PlayStation and other non-Xbox controllers on\n",
++    fprintf(stderr, "  [INPUT] controllers through SDL3 %d.%d.%d\n",
+             SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
+     InterlockedExchange((volatile LONG *)&s_running, 1);
+     for (;;) {
+@@ -306,14 +294,13 @@ static DWORD WINAPI sdl_thread(LPVOID unused)
+         DWORD now = GetTickCount();
+         p_UpdateGamepads();
+         if (now - last_scan >= 500) { rescan(); last_scan = now; }
+-        if (s_auto && s_xi_mask) xinput_edges(now);
+         for (i = 0; i < MAX_SDL; i++) {
+             Pad *p = &s_pads[i];
+             XINPUT_STATE st;
+             WORD lo, hi;
+             if (!p->pad) continue;
+             read_pad(p, &st);
+-            if (s_xi_mask) mirror_check(p, st.Gamepad.wButtons, now);
++            if (p->xbox) xbox_edges(p, st.Gamepad.wButtons, now); else mirror_check(p, st.Gamepad.wButtons, now);
+             EnterCriticalSection(&s_lock);
+             if (memcmp(&st.Gamepad, &p->st.Gamepad, sizeof st.Gamepad)) {
+                 p->st.Gamepad = st.Gamepad;
+@@ -337,9 +324,9 @@ void sdl3pads_start(void)
+     HANDLE th;
+     if (started || InterlockedExchange(&started, 1)) return;
+     e = getenv("RECOMP_SDL_PADS");
+-    if (e && e[0] == '0') { fprintf(stderr, "  [INPUT] SDL3 controllers off (RECOMP_SDL_PADS=0)\n"); return; }
+-    s_auto = !(e && e[0] == '1');            /* 1: every SDL pad, mirrors too */
+-    if (!load_sdl()) { fprintf(stderr, "  [INPUT] SDL3.dll not found beside the program: Xbox controllers only\n"); return; }
++    if (e && e[0] == '0') { fprintf(stderr, "  [INPUT] controllers off (RECOMP_SDL_PADS=0)\n"); return; }
++    s_auto = !(e && e[0] == '1');            /* 1: every pad, mirrors too */
++    if (!load_sdl()) { fprintf(stderr, "  [INPUT] SDL3.dll not found beside the program: no controllers\n"); return; }
+     InitializeCriticalSection(&s_lock);
+     th = CreateThread(NULL, 0, sdl_thread, NULL, 0, NULL);
+     if (th) CloseHandle(th);
+diff --git a/src/input/sdl3_pads.h b/src/input/sdl3_pads.h
+index 78f6b38..ae2368d 100644
+--- a/src/input/sdl3_pads.h
++++ b/src/input/sdl3_pads.h
+@@ -1,20 +1,25 @@
+ /*
+- * sdl3_pads.h -- non-Xbox controllers through SDL3 on Windows (sdl3_pads.c).
+- * Built when RECOMP_SDL3_PADS is defined (CMake: RECOMP_SDL3_INCLUDE_DIR);
+- * otherwise these are no-ops and only XInput is read.
++ * sdl3_pads.h -- the controllers, through SDL3 (sdl3_pads.c). Built on Windows
++ * when RECOMP_SDL3_PADS is defined (CMake: RECOMP_SDL3_INCLUDE_DIR) and
++ * elsewhere with XBOXRECOMP_SDL3; otherwise these are no-ops.
+  */
+ #ifndef SDL3_PADS_H
+ #define SDL3_PADS_H
+ 
+-#if defined(_WIN32) && defined(RECOMP_SDL3_PADS)
++#if defined(_WIN32)
+ #include <windows.h>
+-#include <xinput.h>
+-/* Start the SDL3 thread (once). Does nothing without SDL3.dll beside the
+- * program or with RECOMP_SDL_PADS=0. */
++#include <xinput.h>             /* XINPUT_STATE's layout only: the library is not used */
++#else
++#include "platform/win32_compat.h"
++#endif
++
++#if (defined(_WIN32) && defined(RECOMP_SDL3_PADS)) || (!defined(_WIN32) && defined(XBOXRECOMP_SDL3))
++#define SDL3_PADS_ON 1
++/* Start the SDL3 thread (once). */
+ void sdl3pads_start(void);
+-/* 1 and the pad's state when an SDL3 controller has this port. */
++/* 1 and the pad's state when a controller has this port. */
+ int sdl3pads_get(DWORD port, XINPUT_STATE *out);
+-/* 1 when an SDL3 controller has this port (its motors are set). */
++/* 1 when a controller has this port (its motors are set). */
+ int sdl3pads_rumble(DWORD port, WORD lo, WORD hi);
+ #else
+ #define sdl3pads_start() ((void)0)
+diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
+index f4fdd09..574f16e 100644
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -6,8 +6,8 @@
+  * (analog buttons as bytes, separate trigger channels) and the host
+  * (digital face buttons, trigger axes).
+  *
+- *   _WIN32 -> Windows XInput
+- *   POSIX  -> SDL2 GameController
++ *   Windows, and POSIX with XBOXRECOMP_SDL3 -> SDL3 (sdl3_pads.c)
++ *   other POSIX builds                      -> SDL2 GameController
+  */
+ 
+ #include "xinput_xbox.h"
+@@ -49,24 +49,17 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
+ }
+ 
+ /* ======================================================================== */
+-#if defined(_WIN32)
+-/* ====================  XInput backend  ================================== */
++#if defined(_WIN32) || defined(XBOXRECOMP_SDL3)
++/* ====================  SDL3 backend  ==================================== */
+ /* ======================================================================== */
+ 
+-#include <xinput.h>
+-#pragma comment(lib, "xinput.lib")
+-#include "sdl3_pads.h"      /* non-Xbox controllers (DualSense, DualShock 4, ...) */
++#include "sdl3_pads.h"
+ 
+-/* A host pad on a port: an Xbox controller through XInput, else a controller
+- * SDL3 gave that port (sdl3_pads.c), in XInput's shape either way. */
++/* A host pad on a port, in XInput's shape. */
+ static DWORD host_pad(DWORD port, XINPUT_STATE *st)
+ {
+-    DWORD r;
+     sdl3pads_start();                               /* once; the first read starts it */
+-    r = XInputGetState(port, st);
+-    if (r != ERROR_SUCCESS && sdl3pads_get(port, st))
+-        r = ERROR_SUCCESS;
+-    return r;
++    return sdl3pads_get(port, st) ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
+ }
+ 
+ DWORD xbox_InputHostPad(DWORD port, XINPUT_STATE *st)
+@@ -85,8 +78,7 @@ void xbox_InputInit(void)
+ {
+     for (DWORD i = 0; i < XBOX_MAX_CONTROLLERS; i++) {
+         XINPUT_STATE state;
+-        DWORD result = XInputGetState(i, &state);
+-        g_controller_connected[i] = (result == ERROR_SUCCESS);
++        g_controller_connected[i] = host_pad(i, &state) == ERROR_SUCCESS;
+     }
+ }
+ 
+@@ -186,15 +178,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+ 
+ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+ {
+-    XINPUT_VIBRATION xi_vib;
+-
+     if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
+         return ERROR_DEVICE_NOT_CONNECTED;
+-
+-    xi_vib.wLeftMotorSpeed = pVibration->wLeftMotorSpeed;
+-    xi_vib.wRightMotorSpeed = pVibration->wRightMotorSpeed;
+-    if (XInputSetState(dwPort, &xi_vib) == ERROR_SUCCESS) return ERROR_SUCCESS;
+-    return sdl3pads_rumble(dwPort, xi_vib.wLeftMotorSpeed, xi_vib.wRightMotorSpeed)
++    return sdl3pads_rumble(dwPort, pVibration->wLeftMotorSpeed, pVibration->wRightMotorSpeed)
+         ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
+ }
+ 
+@@ -206,30 +192,19 @@ BOOL xbox_InputIsConnected(DWORD dwPort)
+ 
+ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps)
+ {
+-    XINPUT_CAPABILITIES xi_caps;
+-    DWORD result;
++    XINPUT_STATE st;
+ 
+-    if (dwPort >= XBOX_MAX_CONTROLLERS || !pCaps)
++    (void)dwFlags;
++    if (dwPort >= XBOX_MAX_CONTROLLERS || !pCaps || host_pad(dwPort, &st) != ERROR_SUCCESS)
+         return ERROR_DEVICE_NOT_CONNECTED;
+-
+-    result = XInputGetCapabilities(dwPort, dwFlags, &xi_caps);
+-    if (result != ERROR_SUCCESS) {
+-        XINPUT_STATE st;
+-        if (!sdl3pads_get(dwPort, &st)) return result;
+-        memset(&xi_caps, 0, sizeof xi_caps);               /* an SDL3 pad: a gamepad */
+-        xi_caps.Type = XINPUT_DEVTYPE_GAMEPAD;
+-        xi_caps.SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
+-    }
+-
+     memset(pCaps, 0, sizeof(XBOX_INPUT_CAPABILITIES));
+-    pCaps->Type = xi_caps.Type;
+-    pCaps->SubType = xi_caps.SubType;
+-    pCaps->Flags = xi_caps.Flags;
++    pCaps->Type = 1;            /* XINPUT_DEVTYPE_GAMEPAD */
++    pCaps->SubType = 1;         /* XINPUT_DEVSUBTYPE_GAMEPAD */
+     return ERROR_SUCCESS;
+ }
+ 
+ /* ======================================================================== */
+-#else /* !_WIN32 */
++#else /* POSIX without SDL3 */
+ /* ====================  SDL2 GameController backend  ===================== */
+ /* ======================================================================== */
+ 
+diff --git a/src/input/xinput_xbox.h b/src/input/xinput_xbox.h
+index 005f828..298d3d2 100644
+--- a/src/input/xinput_xbox.h
++++ b/src/input/xinput_xbox.h
+@@ -114,9 +114,8 @@ BOOL xbox_InputIsConnected(DWORD dwPort);
+  */
+ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps);
+ 
+-#if defined(_WIN32)
+-/* A host controller in XInput's shape: an Xbox pad through XInput, else a
+- * controller SDL3 gave that port (sdl3_pads.c). Raw: no hold, no filter, no
++#if defined(_WIN32) || defined(XBOXRECOMP_SDL3)
++/* The host controller on a port in XInput's shape (sdl3_pads.c). Raw: no hold, no filter, no
+  * keyboard. For a host's own menus. */
+ struct _XINPUT_STATE;
+ DWORD xbox_InputHostPad(DWORD dwPort, struct _XINPUT_STATE *pState);
+diff --git a/tests/input_xinput_imports/CMakeLists.txt b/tests/input_xinput_imports/CMakeLists.txt
+deleted file mode 100644
+index 4c09dfc..0000000
+--- a/tests/input_xinput_imports/CMakeLists.txt
++++ /dev/null
+@@ -1,26 +0,0 @@
+-cmake_minimum_required(VERSION 3.20)
+-project(input_xinput_imports C)
+-# The XInput DLL a Windows exe linked against xbox_input imports. mingw-w64's
+-# plain libxinput.a names XINPUT1_3.dll, the DirectX redistributable that
+-# stock Windows 10/11 lacks, so such an exe fails to start there with
+-# 0xC0000135 while Proton (which ships the DLL) runs it fine. The probe links
+-# xbox_input exactly as a game does and the check reads its import table on
+-# the build host with objdump, so no Windows or emulator is needed to run it.
+-# llvm-mingw and mingw-w64 provide CMAKE_OBJDUMP; MSVC does not.
+-if(NOT WIN32)
+-    message(FATAL_ERROR "This check reads a Windows exe's import table.")
+-endif()
+-if(NOT CMAKE_OBJDUMP)
+-    message(FATAL_ERROR "This check needs an objdump (a mingw toolchain).")
+-endif()
+-set(CMAKE_C_STANDARD 11)
+-# Only xbox_input and what it links are built.
+-add_subdirectory(../.. runtime EXCLUDE_FROM_ALL)
+-add_executable(input_xinput_probe probe.c)
+-target_link_libraries(input_xinput_probe PRIVATE xbox_input)
+-enable_testing()
+-add_test(NAME input_xinput_imports
+-         COMMAND ${CMAKE_COMMAND}
+-                 -DOBJDUMP=${CMAKE_OBJDUMP}
+-                 -DEXE=$<TARGET_FILE:input_xinput_probe>
+-                 -P ${CMAKE_CURRENT_SOURCE_DIR}/check_imports.cmake)
+diff --git a/tests/input_xinput_imports/check_imports.cmake b/tests/input_xinput_imports/check_imports.cmake
+deleted file mode 100644
+index 0f21475..0000000
+--- a/tests/input_xinput_imports/check_imports.cmake
++++ /dev/null
+@@ -1,21 +0,0 @@
+-# cmake -DOBJDUMP=<objdump> -DEXE=<exe> -P check_imports.cmake
+-# Passes when EXE imports XINPUT1_4.dll and no other XInput DLL.
+-execute_process(COMMAND ${OBJDUMP} -p ${EXE}
+-                OUTPUT_VARIABLE dump RESULT_VARIABLE rc)
+-if(NOT rc EQUAL 0)
+-    message(FATAL_ERROR "${OBJDUMP} -p ${EXE} failed (${rc})")
+-endif()
+-string(REGEX MATCHALL "DLL Name: [^\r\n]+" names "${dump}")
+-set(xinput "")
+-foreach(n IN LISTS names)
+-    string(REPLACE "DLL Name: " "" n "${n}")
+-    string(TOUPPER "${n}" n)
+-    if(n MATCHES "^XINPUT")
+-        list(APPEND xinput "${n}")
+-    endif()
+-endforeach()
+-message(STATUS "XInput imports: ${xinput}")
+-if(NOT xinput STREQUAL "XINPUT1_4.DLL")
+-    message(FATAL_ERROR "expected only XINPUT1_4.DLL, got '${xinput}': "
+-        "XINPUT1_3.dll is the DirectX redistributable, absent on stock Windows")
+-endif()
+diff --git a/tests/input_xinput_imports/probe.c b/tests/input_xinput_imports/probe.c
+deleted file mode 100644
+index 6acc5ae..0000000
+--- a/tests/input_xinput_imports/probe.c
++++ /dev/null
+@@ -1,17 +0,0 @@
+-/* Calls the three XInput entry points the input backend uses, so the linker
+- * keeps the XInput import the toolkit's link line selects. Run on Windows it
+- * only has to start (with no pad connected the calls just fail); the loader
+- * stops it with 0xC0000135 first if the imported DLL is missing. */
+-#include <windows.h>
+-#include <xinput.h>
+-
+-int main(void)
+-{
+-    XINPUT_STATE st;
+-    XINPUT_VIBRATION vib = {0};
+-    XINPUT_CAPABILITIES caps;
+-    DWORD rc = XInputGetState(0, &st);
+-    rc ^= XInputSetState(0, &vib);
+-    rc ^= XInputGetCapabilities(0, XINPUT_FLAG_GAMEPAD, &caps);
+-    return (int)rc;
+-}
+-- 
+2.56.1.windows.1
+

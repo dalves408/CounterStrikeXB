@@ -1,0 +1,265 @@
+From 4a12aa166f428e9db7be2145d78735a8b9e001ad Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH 46/48] kernel: 28-byte KDPC, absolute timers, borrowed event
+ handles, empty searches
+
+What the voice library (XHV) needs, from insignia-support: KeInitializeDpc cleared 4 bytes too many (XHV's engine pointer), and KeSetTimer fired absolute due times at once. ObReferenceObjectByHandle borrows the host handle instead of closing it later, and a search that finds nothing is STATUS_NO_SUCH_FILE.
+---
+ src/kernel/kernel_bridge.c | 102 ++++++++++++++++++++++++++++++-------
+ src/kernel/kernel_file.c   |  16 +++---
+ 2 files changed, 95 insertions(+), 23 deletions(-)
+
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index a047b1d..25704c8 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -577,6 +577,8 @@ static RECOMP_TLS uint32_t g_thread_obj_va;
+ 
+ static void ke_shadow_insert(uint32_t guest_va, HANDLE host);
+ static void ke_shadow_remove(uint32_t guest_va);
++static void ke_shadow_borrow(uint32_t guest_va, HANDLE host);
++static void ob_event_bodies_forget(uint32_t token);
+ 
+ static void thobj_lock(void)
+ {
+@@ -1014,6 +1016,7 @@ static void bridge_NtClose(void)
+ 
+     bridge_forget_async_handle(raw_handle);
+     thobj_detach_token(raw_handle);
++    ob_event_bodies_forget(raw_handle);
+ 
+     /* Close real handles but skip fake/synthetic ones */
+     if (raw_handle && raw_handle != 0xDEAD0001u && raw_handle != 0xBEEF0010u) {
+@@ -3530,7 +3533,9 @@ int xbox_DpcDrainHere(void)
+  * VOID KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine,
+  *                       PVOID DeferredContext)
+  *
+- * Initializes a DPC object. The Xbox KDPC structure is 32 bytes.
++ * Initializes a DPC object. The Xbox KDPC is 28 bytes (0x1C).
++ * Clearing 32 wiped the title's next word: XHV, the voice library, keeps its
++ * engine pointer there (Counter-Strike: DPC 0x3A5E10, engine 0x3A5E2C).
+  * We zero it and set the routine and context pointers.
+  */
+ static void bridge_KeInitializeDpc(void)
+@@ -3543,13 +3548,13 @@ static void bridge_KeInitializeDpc(void)
+      * makes this memset write through NULL inside the bridge. The export
+      * returns void, so refusing is doing nothing -- which is what the real
+      * kernel does with an object it cannot write. */
+-    if (!bridge_buf_ok(dpc_va, 32, "KeInitializeDpc")) {
++    if (!bridge_buf_ok(dpc_va, 28, "KeInitializeDpc")) {
+         g_eax = 0;
+         return;
+     }
+ 
+-    /* Zero the structure (32 bytes) */
+-    memset(XBOX_TO_NATIVE(dpc_va), 0, 32);
++    /* Zero the structure (28 bytes, no more: see above) */
++    memset(XBOX_TO_NATIVE(dpc_va), 0, 28);
+ 
+     /* Set Type (0x13 = DpcObject) and fields */
+     BRIDGE_MEM16(dpc_va + 0) = 0x13;   /* Type */
+@@ -3738,9 +3743,9 @@ static void bridge_KeInitializeTimerEx(void)
+  * during XInitDevices and enumerates from it.
+  *
+  * A due time is in 100 ns units, negative for relative and positive for an
+- * absolute time since 1601. Only the relative form is honoured here; an
+- * absolute due time is treated as immediate, which is wrong in principle and
+- * has not come up in practice.
++ * absolute time since 1601, on KeQuerySystemTime's clock. The voice library
++ * (XHV) keeps its 20 ms beat with absolute times; fired at once, its frame ran
++ * hundreds of times a second.
+  *
+  * ponytail: one thread, a fixed table, and a 10 ms tick, so a due time is late
+  * by up to a tick and a periodic timer drifts. Nothing here is scheduling
+@@ -3957,10 +3962,22 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
+                              long period_ms, uint32_t dpc_va)
+ {
+-    long long delay_ms = (due_100ns < 0) ? (-due_100ns) / 10000 : 0;
++    long long delay_ms;
+     int i, free_slot = -1;
+     uint32_t was_set = 0;
+ 
++    if (due_100ns <= 0) {
++        delay_ms = (-due_100ns) / 10000;
++    } else {                            /* absolute; one already past fires at once */
++        LARGE_INTEGER now;
++        long long ahead;
++        xbox_KeQuerySystemTime(&now);
++        ahead = due_100ns - now.QuadPart;
++        delay_ms = ahead > 0 ? (ahead + 9999) / 10000 : 0;
++        if (delay_ms > 3600000)         /* an hour: not a plausible schedule */
++            delay_ms = 0;
++    }
++
+     if (!g_timer_started) {
+         InitializeCriticalSection(&g_timer_lock);
+         g_timer_started = 1;
+@@ -4053,6 +4070,7 @@ static void bridge_RtlNtStatusToDosError(void)
+     case 0xC0000022: g_eax = 5; break;          /* STATUS_ACCESS_DENIED → ERROR_ACCESS_DENIED */
+     case 0xC0000008: g_eax = 6; break;          /* STATUS_INVALID_HANDLE → ERROR_INVALID_HANDLE */
+     case 0xC0000017: g_eax = 8; break;          /* STATUS_NO_MEMORY → ERROR_NOT_ENOUGH_MEMORY */
++    case 0xC000000F: g_eax = 2; break;          /* STATUS_NO_SUCH_FILE: a search that found nothing */
+     case 0xC000000D: g_eax = 87; break;         /* STATUS_INVALID_PARAMETER → ERROR_INVALID_PARAMETER */
+     /* The informational and warning codes, which are not failures and must
+      * not fall through to the generic answer.
+@@ -5497,6 +5515,29 @@ static void bridge_IoCreateSymbolicLink(void)
+ }
+ 
+ /* ── ObReferenceObjectByHandle (ordinal 246) ─────────────── */
++/* The guest bodies handed out for host handles (see below), one per token. The
++ * handle stays the title's: it is borrowed here, never closed. */
++#define OB_EVENT_BODIES 128
++static struct { uint32_t token, body; HANDLE host; } s_ob_bodies[OB_EVENT_BODIES];
++
++/* The title closes a handle: its body must let go of it first. The number is
++ * free for the next host object from then on, so a body that kept it would
++ * signal -- or, when the token came back, close -- somebody else's object.
++ * That is how a DNS lookup destroyed the event D3D waits on (Downloader.xbe
++ * froze on its first full push buffer after a download). */
++static void ob_event_bodies_forget(uint32_t token)
++{
++    int i;
++
++    for (i = 0; i < OB_EVENT_BODIES; i++) {
++        if (s_ob_bodies[i].body && s_ob_bodies[i].token == token && s_ob_bodies[i].host) {
++            s_ob_bodies[i].host = NULL;
++            ke_shadow_borrow(s_ob_bodies[i].body, NULL);
++            return;
++        }
++    }
++}
++
+ static void bridge_ObReferenceObjectByHandle(void)
+ {
+     /* Xbox: NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, PVOID ObjectType, PVOID* Object)
+@@ -5524,27 +5565,26 @@ static void bridge_ObReferenceObjectByHandle(void)
+      * reused; a closed handle's token coming back with a new host event
+      * re-points it. */
+     {
+-        static struct { uint32_t token, body; HANDLE host; } objs[128];
+         HANDLE host = handle ? bridge_resolve_handle(handle) : NULL;
+         uint32_t body = 0;
+         int i, free_i = -1;
+         if (host) {
+-            for (i = 0; i < 128; i++) {
+-                if (objs[i].body && objs[i].token == handle) { body = objs[i].body; break; }
+-                if (!objs[i].body && free_i < 0) free_i = i;
++            for (i = 0; i < OB_EVENT_BODIES; i++) {
++                if (s_ob_bodies[i].body && s_ob_bodies[i].token == handle) { body = s_ob_bodies[i].body; break; }
++                if (!s_ob_bodies[i].body && free_i < 0) free_i = i;
+             }
+             if (!body && free_i >= 0 && (body = xbox_HeapAlloc(16, 16)) != 0) {
+                 BRIDGE_MEM32(body + 0) = 0x00040000u;      /* Type 0 (event), Size 4 dwords */
+                 BRIDGE_MEM32(body + 4) = 0;                /* SignalState */
+                 BRIDGE_MEM32(body + 8) = body + 8;         /* empty wait list */
+                 BRIDGE_MEM32(body + 12) = body + 8;
+-                objs[free_i].token = handle;
+-                objs[free_i].body = body;
++                s_ob_bodies[free_i].token = handle;
++                s_ob_bodies[free_i].body = body;
+                 i = free_i;
+             }
+-            if (body && objs[i].host != host) {
+-                objs[i].host = host;
+-                ke_shadow_insert(body, host);
++            if (body && s_ob_bodies[i].host != host) {
++                s_ob_bodies[i].host = host;
++                ke_shadow_borrow(body, host);
+             }
+         }
+         if (object_ptr) BRIDGE_MEM32(object_ptr) = body;
+@@ -7797,6 +7837,34 @@ static void ke_shadow_insert(uint32_t guest_va, HANDLE host)
+     CloseHandle(host);
+ }
+ 
++/* Point a guest object at a host handle that somebody else owns, or at none
++ * (host NULL). Unlike ke_shadow_insert, no handle is ever closed here. */
++static void ke_shadow_borrow(uint32_t guest_va, HANDLE host)
++{
++    uint32_t i, slot = KE_SHADOW_SIZE;
++
++    if (!guest_va)
++        return;
++    ke_shadow_init();
++    EnterCriticalSection(&g_ke_shadow_cs);
++    for (i = 0; i < KE_SHADOW_SIZE; i++) {
++        if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va) {
++            slot = i;
++            break;
++        }
++        if (!g_ke_shadow[i].in_use && slot == KE_SHADOW_SIZE)
++            slot = i;
++    }
++    if (slot < KE_SHADOW_SIZE) {
++        g_ke_shadow[slot].guest_va    = guest_va;
++        g_ke_shadow[slot].host_handle = host;
++        g_ke_shadow[slot].in_use      = 1;
++    } else {
++        fprintf(stderr, "  [KERNEL] Ke shadow table full; dropping VA 0x%08X\n", guest_va);
++    }
++    LeaveCriticalSection(&g_ke_shadow_cs);
++}
++
+ /* Look up the host HANDLE for a guest object VA. Returns NULL if not found. */
+ static HANDLE ke_shadow_lookup(uint32_t guest_va)
+ {
+diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
+index 3fcdc97..1d50312 100644
+--- a/src/kernel/kernel_file.c
++++ b/src/kernel/kernel_file.c
+@@ -958,6 +958,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+ {
+     DIR_CONTEXT* ctx;
+     PXBOX_FILE_DIRECTORY_INFORMATION entry;
++    NTSTATUS none;
+     (void)Event; (void)ApcRoutine; (void)ApcContext;
+ 
+     if (!IoStatusBlock || !FileInformation)
+@@ -972,6 +973,9 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+     if (!ctx)
+         return STATUS_INSUFFICIENT_RESOURCES;
+ 
++    /* A search that finds nothing at all is "no such file", as on the console;
++     * "no more files" only ends one that found something. */
++    none = (RestartScan || !ctx->first_done) ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
+     if (RestartScan || !ctx->first_done) {
+         if (ctx->find_handle && ctx->find_handle != INVALID_HANDLE_VALUE) {
+             FindClose(ctx->find_handle);
+@@ -1000,8 +1004,8 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+         ctx->find_handle = FindFirstFileW(search_path, &ctx->find_data);
+         if (ctx->find_handle == INVALID_HANDLE_VALUE) {
+             ctx->find_handle = NULL;
+-            IoStatusBlock->Status = STATUS_NO_MORE_FILES;
+-            return STATUS_NO_MORE_FILES;
++            IoStatusBlock->Status = none;
++            return none;
+         }
+         ctx->first_done = TRUE;
+     } else {
+@@ -1009,8 +1013,8 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+             FindClose(ctx->find_handle);
+             ctx->find_handle = NULL;
+             ctx->file_handle = NULL;
+-            IoStatusBlock->Status = STATUS_NO_MORE_FILES;
+-            return STATUS_NO_MORE_FILES;
++            IoStatusBlock->Status = none;
++            return none;
+         }
+     }
+ 
+@@ -1021,8 +1025,8 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+             FindClose(ctx->find_handle);
+             ctx->find_handle = NULL;
+             ctx->file_handle = NULL;
+-            IoStatusBlock->Status = STATUS_NO_MORE_FILES;
+-            return STATUS_NO_MORE_FILES;
++            IoStatusBlock->Status = none;
++            return none;
+         }
+     }
+ 
+-- 
+2.56.1.windows.1
+

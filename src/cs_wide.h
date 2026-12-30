@@ -15,4 +15,20 @@ void  cs_wide_perspective(void);  /* gluPerspective: widen its aspect */
 float cs_wide_frustum_begin(void);/* R_SetFrustum: cull with the wider view; returns what to restore */
 void  cs_wide_frustum_end(float saved);
 
+int   cs_wide_anchor(unsigned frame, float lo, float hi, float top, uint32_t tex);   /* 2D in a match: -1 left edge, 0 middle, 1 right */
+
+/* A draw across the whole picture that starts a fraction of a pixel inside
+ * its edge (Direct3D's 0.53 pixel offset). On the console's own grid it
+ * covers the first pixel; on a finer one the first column and row would show
+ * the picture below. Stretches it to the edge, the far side unmoved:
+ * x' = x * *k + *o. per: real pixels per pixel of lo, hi and size. */
+static __inline void cs_edge_fit(float lo, float hi, float size, float per, int msaa, float *k, float *o)
+{
+    float to = msaa > 1 ? 0.0f : 0.5f / per - 1.0f / 64.0f;
+    *k = 1.0f; *o = 0.0f;
+    if (!(lo > to && lo <= 1.0f && hi >= size - 1.0f)) return;
+    *k = (hi - to) / (hi - lo);
+    *o = hi - hi * *k;
+}
+
 #endif

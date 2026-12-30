@@ -46,6 +46,18 @@ if (-not (Test-Path -LiteralPath (Join-Path $sdlDir 'include\SDL3\SDL.h'))) {
     Remove-Item -LiteralPath $zip
 }
 Write-Host "SDL3 $($sdl.version) in $sdlDir"
+# The Vulkan renderer's three libraries, at their pinned commits, in .deps.
+foreach ($name in 'volk', 'Vulkan-Headers', 'glslang') {
+    $lib = $dep.vulkan.$name
+    $dir = Join-Path $root ".deps\$name"
+    if (-not (Test-Path -LiteralPath (Join-Path $dir '.git'))) {
+        & git clone --quiet --no-checkout $lib.url $dir
+        if ($LASTEXITCODE -ne 0) { throw "git clone failed: $($lib.url)" }
+    }
+    & git -C $dir -c advice.detachedHead=false checkout --quiet $lib.commit
+    if ($LASTEXITCODE -ne 0) { throw "$name has no commit $($lib.commit)" }
+    Write-Host "$name pinned at $($lib.commit)"
+}
 if (-not $SkipPython) {
     & python -m pip install --quiet --target (Join-Path $root '.deps') "capstone==$($dep.capstone)"
     if ($LASTEXITCODE -ne 0) { throw 'pip install capstone failed' }

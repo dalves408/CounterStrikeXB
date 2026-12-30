@@ -1,0 +1,659 @@
+From 99a03c59141c48bc23a2457167a03f3d13645e7e Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH 56/57] kernel: DES without a library, and the emulated disk on
+ every platform
+
+---
+ src/kernel/CMakeLists.txt  |   6 +-
+ src/kernel/des_soft.h      |  94 +++++++++++++++++++++++++++++
+ src/kernel/kernel.h        |  10 ++--
+ src/kernel/kernel_bridge.c |   2 -
+ src/kernel/kernel_crypto.c |  14 ++++-
+ src/kernel/kernel_file.c   | 109 ++++++++++++++++++++++++++++++++++
+ src/kernel/kernel_path.c   |  47 ++-------------
+ src/kernel/kernel_vdisk.c  | 117 ++++++++++++++++++++++++++-----------
+ 8 files changed, 312 insertions(+), 87 deletions(-)
+ create mode 100644 src/kernel/des_soft.h
+
+diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
+index 4d65cda..671d692 100644
+--- a/src/kernel/CMakeLists.txt
++++ b/src/kernel/CMakeLists.txt
+@@ -54,9 +54,9 @@ if(WIN32)
+     # include path that "platform/xbox_winnt.h" resolves against.
+     target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt ws2_32 iphlpapi)
+ else()
+-    # Linux: platform layer (POSIX host primitives) + OpenSSL for crypto.
+-    find_package(OpenSSL REQUIRED)
+-    target_link_libraries(xbox_kernel PUBLIC platform OpenSSL::Crypto)
++    # Linux: platform layer (POSIX host primitives). The crypto is all in
++    # kernel_crypto.c (DES: des_soft.h).
++    target_link_libraries(xbox_kernel PUBLIC platform)
+ endif()
+ 
+ if(MSVC)
+diff --git a/src/kernel/des_soft.h b/src/kernel/des_soft.h
+new file mode 100644
+index 0000000..af261a4
+--- /dev/null
++++ b/src/kernel/des_soft.h
+@@ -0,0 +1,94 @@
++/* des_soft.h -- DES and triple DES (FIPS 46-3, EDE with three keys), one 8-byte block at a time, for hosts without
++ * BCrypt. Bits are numbered as the standard does, 1 the highest. */
++#ifndef DES_SOFT_H
++#define DES_SOFT_H
++#include <stdint.h>
++#include <string.h>
++
++typedef struct { uint64_t k[3][16]; int triple; } DesSoft;
++
++static uint64_t des_soft_perm(uint64_t v, int from, const uint8_t *t, int n)
++{
++    uint64_t r = 0;
++    int i;
++    for (i = 0; i < n; i++) r = r << 1 | (v >> (from - t[i]) & 1u);
++    return r;
++}
++static uint64_t des_soft_load(const uint8_t *p) { uint64_t v = 0; int i; for (i = 0; i < 8; i++) v = v << 8 | p[i]; return v; }
++
++static void des_soft_schedule(uint64_t *k, const uint8_t *key)
++{
++    static const uint8_t pc1[56] = { 57,49,41,33,25,17,9,1,58,50,42,34,26,18,10,2,59,51,43,35,27,19,11,3,60,52,44,36,
++        63,55,47,39,31,23,15,7,62,54,46,38,30,22,14,6,61,53,45,37,29,21,13,5,28,20,12,4 };
++    static const uint8_t pc2[48] = { 14,17,11,24,1,5,3,28,15,6,21,10,23,19,12,4,26,8,16,7,27,20,13,2,
++        41,52,31,37,47,55,30,40,51,45,33,48,44,49,39,56,34,53,46,42,50,36,29,32 };
++    uint64_t v = des_soft_perm(des_soft_load(key), 64, pc1, 56);
++    uint32_t c = (uint32_t)(v >> 28), d = (uint32_t)v & 0x0FFFFFFFu;
++    int i, s;
++    for (i = 0; i < 16; i++) {
++        s = i == 0 || i == 1 || i == 8 || i == 15 ? 1 : 2;
++        c = (c << s | c >> (28 - s)) & 0x0FFFFFFFu;
++        d = (d << s | d >> (28 - s)) & 0x0FFFFFFFu;
++        k[i] = des_soft_perm((uint64_t)c << 28 | d, 56, pc2, 48);
++    }
++}
++
++static uint32_t des_soft_f(uint32_t r, uint64_t k)
++{
++    static const uint8_t s[8][64] = {
++        { 14,4,13,1,2,15,11,8,3,10,6,12,5,9,0,7,0,15,7,4,14,2,13,1,10,6,12,11,9,5,3,8,
++          4,1,14,8,13,6,2,11,15,12,9,7,3,10,5,0,15,12,8,2,4,9,1,7,5,11,3,14,10,0,6,13 },
++        { 15,1,8,14,6,11,3,4,9,7,2,13,12,0,5,10,3,13,4,7,15,2,8,14,12,0,1,10,6,9,11,5,
++          0,14,7,11,10,4,13,1,5,8,12,6,9,3,2,15,13,8,10,1,3,15,4,2,11,6,7,12,0,5,14,9 },
++        { 10,0,9,14,6,3,15,5,1,13,12,7,11,4,2,8,13,7,0,9,3,4,6,10,2,8,5,14,12,11,15,1,
++          13,6,4,9,8,15,3,0,11,1,2,12,5,10,14,7,1,10,13,0,6,9,8,7,4,15,14,3,11,5,2,12 },
++        { 7,13,14,3,0,6,9,10,1,2,8,5,11,12,4,15,13,8,11,5,6,15,0,3,4,7,2,12,1,10,14,9,
++          10,6,9,0,12,11,7,13,15,1,3,14,5,2,8,4,3,15,0,6,10,1,13,8,9,4,5,11,12,7,2,14 },
++        { 2,12,4,1,7,10,11,6,8,5,3,15,13,0,14,9,14,11,2,12,4,7,13,1,5,0,15,10,3,9,8,6,
++          4,2,1,11,10,13,7,8,15,9,12,5,6,3,0,14,11,8,12,7,1,14,2,13,6,15,0,9,10,4,5,3 },
++        { 12,1,10,15,9,2,6,8,0,13,3,4,14,7,5,11,10,15,4,2,7,12,9,5,6,1,13,14,0,11,3,8,
++          9,14,15,5,2,8,12,3,7,0,4,10,1,13,11,6,4,3,2,12,9,5,15,10,11,14,1,7,6,0,8,13 },
++        { 4,11,2,14,15,0,8,13,3,12,9,7,5,10,6,1,13,0,11,7,4,9,1,10,14,3,5,12,2,15,8,6,
++          1,4,11,13,12,3,7,14,10,15,6,8,0,5,9,2,6,11,13,8,1,4,10,7,9,5,0,15,14,2,3,12 },
++        { 13,2,8,4,6,15,11,1,10,9,3,14,5,0,12,7,1,15,13,8,10,3,7,4,12,5,6,11,0,14,9,2,
++          7,11,4,1,9,12,14,2,0,6,10,13,15,3,5,8,2,1,14,7,4,10,8,13,15,12,9,0,3,5,6,11 } };
++    static const uint8_t p[32] = { 16,7,20,21,29,12,28,17,1,15,23,26,5,18,31,10,2,8,24,14,32,27,3,9,19,13,30,6,22,11,4,25 };
++    uint64_t w = (uint64_t)(r & 1u) << 33 | (uint64_t)r << 1 | r >> 31;    /* bit 32, the 32 bits, bit 1 */
++    uint32_t o = 0;
++    int i;
++    for (i = 0; i < 8; i++) {
++        uint32_t x = (uint32_t)((w >> (28 - 4 * i)) & 0x3Fu) ^ (uint32_t)((k >> (42 - 6 * i)) & 0x3Fu);
++        o = o << 4 | s[i][(x & 0x20u) | (x & 1u) << 4 | (x >> 1 & 0xFu)];
++    }
++    return (uint32_t)des_soft_perm(o, 32, p, 32);
++}
++
++static uint64_t des_soft_one(uint64_t v, const uint64_t *k, int encrypt)
++{
++    uint8_t ip[64], fp[64];
++    uint32_t l, r, t;
++    int i;
++    for (i = 0; i < 64; i++) ip[i] = (uint8_t)((i < 32 ? 58 : 57) + 2 * (i / 8 % 4) - 8 * (i % 8));
++    for (i = 0; i < 64; i++) fp[ip[i] - 1] = (uint8_t)(i + 1);
++    v = des_soft_perm(v, 64, ip, 64);
++    l = (uint32_t)(v >> 32); r = (uint32_t)v;
++    for (i = 0; i < 16; i++) { t = r; r = l ^ des_soft_f(r, k[encrypt ? i : 15 - i]); l = t; }
++    return des_soft_perm((uint64_t)r << 32 | l, 64, fp, 64);
++}
++
++static void des_soft_key(DesSoft *d, const uint8_t *key, int triple)
++{
++    int i;
++    d->triple = triple;
++    for (i = 0; i < (triple ? 3 : 1); i++) des_soft_schedule(d->k[i], key + 8 * i);
++}
++static void des_soft_block(const DesSoft *d, uint8_t *out, const uint8_t *in, int encrypt)
++{
++    uint64_t v = des_soft_load(in);
++    int i;
++    if (!d->triple) v = des_soft_one(v, d->k[0], encrypt);
++    else if (encrypt) v = des_soft_one(des_soft_one(des_soft_one(v, d->k[0], 1), d->k[1], 0), d->k[2], 1);
++    else v = des_soft_one(des_soft_one(des_soft_one(v, d->k[2], 0), d->k[1], 1), d->k[0], 0);
++    for (i = 7; i >= 0; i--) { out[i] = (uint8_t)v; v >>= 8; }
++}
++#endif
+diff --git a/src/kernel/kernel.h b/src/kernel/kernel.h
+index 68ad16a..b9df951 100644
+--- a/src/kernel/kernel.h
++++ b/src/kernel/kernel.h
+@@ -591,12 +591,15 @@ int xbox_path_tree(const char *xbox_path);
+ /* The partition table sector the raw disk carries at offset 0x800. */
+ void xbox_build_partition_table(unsigned char sector[512]);
+ 
+-#if defined(_WIN32)
+ /* The disk's raw devices, emulated in memory (kernel_vdisk.c). The path layer
+  * translates \Device\Harddisk0\PartitionN to XBOX_VDISK_PREFIX "N". */
++#if defined(_WIN32)
+ #define XBOX_VDISK_PREFIX L"\\\\?\\XboxVirtualDisk\\Partition"
+-void     xbox_vdisk_init(const wchar_t *save_dir);
+-const wchar_t *xbox_vdisk_save_dir(void);
++#else
++#define XBOX_VDISK_PREFIX "/dev/XboxVirtualDisk/Partition"
++#endif
++void     xbox_vdisk_init(const xbox_host_char *save_dir);
++const xbox_host_char *xbox_vdisk_save_dir(void);
+ HANDLE   xbox_vdisk_open(int part);
+ int      xbox_vdisk_part(HANDLE h);             /* -1: not a device handle */
+ int      xbox_vdisk_close(HANDLE h);
+@@ -605,7 +608,6 @@ NTSTATUS xbox_vdisk_io(HANDLE h, int write, void *buf, uint32_t len,
+                        const LARGE_INTEGER *off, uint32_t *done);
+ int      xbox_vdisk_get_pos(HANDLE h, uint64_t *pos);
+ int      xbox_vdisk_set_pos(HANDLE h, uint64_t pos);
+-#endif
+ 
+ /* 1 when the directory holding host_path exists (kernel_file.c, per backend). */
+ int xbox_host_parent_exists(const xbox_host_char *host_path);
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 25704c8..8322d2c 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -5429,11 +5429,9 @@ static void bridge_NtDeviceIoControlFile(void)
+             return;
+         }
+         size.QuadPart = 0;
+-#ifdef _WIN32
+         if (xbox_vdisk_part(h) >= 0)
+             size.QuadPart = (LONGLONG)xbox_vdisk_size(xbox_vdisk_part(h));
+         else
+-#endif
+         if (h && h != INVALID_HANDLE_VALUE)
+             GetFileSizeEx(h, &size);
+         BRIDGE_MEM32(out_va +  0) = 0;                       /* StartingOffset */
+diff --git a/src/kernel/kernel_crypto.c b/src/kernel/kernel_crypto.c
+index 7a9860e..c3efd47 100644
+--- a/src/kernel/kernel_crypto.c
++++ b/src/kernel/kernel_crypto.c
+@@ -500,7 +500,8 @@ ULONG __stdcall xbox_XcModExp(PULONG Result, PULONG Base, PULONG Exponent, PULON
+  * triple DES in CBC mode through these. The key table is the title's opaque
+  * buffer (XC_SERVICE_DES_TABLESIZE 0x80, DES3 0x180); here it holds a tag,
+  * the cipher and the raw key, and the work is done by BCrypt in ECB mode
+- * with the chaining done here. Key handles are cached by key.
++ * (des_soft.h on other hosts) with the chaining done here. Key handles are
++ * cached by key.
+  * Operation: 1 encrypts, 0 decrypts. Cipher: 0 DES, 1 triple DES.
+  * ============================================================================ */
+ 
+@@ -584,10 +585,17 @@ static void des_block(const DesTable *t, UCHAR *out, const UCHAR *in, int encryp
+         BCryptDecrypt(h, buf, 8, NULL, NULL, 0, out, 8, &got, 0);
+ }
+ #else
++#include "des_soft.h"
+ static void des_block(const DesTable *t, UCHAR *out, const UCHAR *in, int encrypt)
+ {
+-    (void)t; (void)encrypt;
+-    memmove(out, in, 8);
++    static __thread DesSoft d;          /* the last key this thread used: a packet is many blocks of one */
++    static __thread DesTable last;
++    if (!t || t->tag != DES_TAG) { memmove(out, in, 8); return; }
++    if (memcmp(&last, t, sizeof last)) {
++        des_soft_key(&d, t->key, t->cipher != 0);
++        last = *t;
++    }
++    des_soft_block(&d, out, in, encrypt);
+ }
+ #endif
+ 
+diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
+index 1d50312..46b49c4 100644
+--- a/src/kernel/kernel_file.c
++++ b/src/kernel/kernel_file.c
+@@ -1292,6 +1292,13 @@ static int posix_obj_path(PXBOX_OBJECT_ATTRIBUTES oa, char* host_path, size_t n)
+     return xbox_translate_path(xbox_path, host_path, (DWORD)n) ? 1 : 0;
+ }
+ 
++/* The number of the raw disk device a host path names (kernel_vdisk.c), or -1. */
++static int posix_vdisk_path(const char *p)
++{
++    size_t n = sizeof XBOX_VDISK_PREFIX - 1;
++    return !strncmp(p, XBOX_VDISK_PREFIX, n) && p[n] >= '0' && p[n] <= '5' && !p[n + 1] ? p[n] - '0' : -1;
++}
++
+ NTSTATUS __stdcall xbox_NtCreateFile(
+     PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
+     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
+@@ -1310,6 +1317,23 @@ NTSTATUS __stdcall xbox_NtCreateFile(
+     }
+ 
+     int fd;
++    /* A raw disk device: the emulated drive. Opened as a directory, for a
++     * free-space query, it is the save folder instead. */
++    if (posix_vdisk_path(host_path) >= 0) {
++        if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
++            snprintf(host_path, sizeof host_path, "%s", xbox_vdisk_save_dir());
++        } else {
++            HANDLE h = xbox_vdisk_open(posix_vdisk_path(host_path));
++            if (IoStatusBlock) {
++                IoStatusBlock->Status = h ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++                IoStatusBlock->Information = h ? 1 : 0;
++            }
++            if (!h)
++                return STATUS_UNSUCCESSFUL;
++            *FileHandle = h;
++            return STATUS_SUCCESS;
++        }
++    }
+     /* A partition device opened as a directory: the volume, for a free-space
+      * query, rather than the image's bytes. As in the Win32 backend, the
+      * directory holding the image answers that. */
+@@ -1397,6 +1421,15 @@ NTSTATUS __stdcall xbox_NtReadFile(
+     if (!IoStatusBlock)
+         return STATUS_INVALID_PARAMETER;
+ 
++    if (xbox_vdisk_part(FileHandle) >= 0) {
++        uint32_t done = 0;
++        NTSTATUS st = xbox_vdisk_io(FileHandle, 0, Buffer, Length, ByteOffset, &done);
++        IoStatusBlock->Status = st;
++        IoStatusBlock->Information = done;
++        if (st == STATUS_SUCCESS && Event) SetEvent(Event);
++        return st;
++    }
++
+     int fd = w32_handle_fd(FileHandle);
+     if (fd < 0) {
+         IoStatusBlock->Status = STATUS_INVALID_HANDLE;
+@@ -1434,6 +1467,15 @@ NTSTATUS __stdcall xbox_NtWriteFile(
+     if (!IoStatusBlock)
+         return STATUS_INVALID_PARAMETER;
+ 
++    if (xbox_vdisk_part(FileHandle) >= 0) {
++        uint32_t done = 0;
++        NTSTATUS st = xbox_vdisk_io(FileHandle, 1, Buffer, Length, ByteOffset, &done);
++        IoStatusBlock->Status = st;
++        IoStatusBlock->Information = done;
++        if (st == STATUS_SUCCESS && Event) SetEvent(Event);
++        return st;
++    }
++
+     int fd = w32_handle_fd(FileHandle);
+     if (fd < 0) {
+         IoStatusBlock->Status = STATUS_INVALID_HANDLE;
+@@ -1462,6 +1504,8 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
+ {
+     XBOX_TRACE(XBOX_LOG_FILE, "NtClose(handle=%p)", Handle);
+     if (Handle && Handle != INVALID_HANDLE_VALUE) {
++        if (xbox_vdisk_close(Handle))
++            return STATUS_SUCCESS;
+         overwrite_settle(w32_handle_fd(Handle));
+         /* Before CloseHandle: once the object is freed its address can come
+          * back as the next handle, which must not inherit this search. */
+@@ -1491,6 +1535,54 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
+     if (!IoStatusBlock || !FileInformation)
+         return STATUS_INVALID_PARAMETER;
+ 
++    /* The emulated disk: a device of fixed size, no times. */
++    {
++        int part = xbox_vdisk_part(FileHandle);
++        if (part >= 0) {
++            uint64_t size = xbox_vdisk_size(part), pos = 0;
++            switch (FileInformationClass) {
++            case XboxFileBasicInformation: {
++                PXBOX_FILE_BASIC_INFORMATION info = (PXBOX_FILE_BASIC_INFORMATION)FileInformation;
++                memset(info, 0, sizeof *info);
++                info->FileAttributes = FILE_ATTRIBUTE_NORMAL;
++                IoStatusBlock->Information = sizeof *info;
++                break;
++            }
++            case XboxFileStandardInformation: {
++                PXBOX_FILE_STANDARD_INFORMATION info = (PXBOX_FILE_STANDARD_INFORMATION)FileInformation;
++                memset(info, 0, sizeof *info);
++                info->AllocationSize.QuadPart = (LONGLONG)size;
++                info->EndOfFile.QuadPart = (LONGLONG)size;
++                info->NumberOfLinks = 1;
++                IoStatusBlock->Information = sizeof *info;
++                break;
++            }
++            case XboxFilePositionInformation: {
++                PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
++                xbox_vdisk_get_pos(FileHandle, &pos);
++                info->CurrentByteOffset.QuadPart = (LONGLONG)pos;
++                IoStatusBlock->Information = sizeof *info;
++                break;
++            }
++            case XboxFileNetworkOpenInformation: {
++                PXBOX_FILE_NETWORK_OPEN_INFORMATION info = (PXBOX_FILE_NETWORK_OPEN_INFORMATION)FileInformation;
++                memset(info, 0, sizeof *info);
++                info->EndOfFile.QuadPart = (LONGLONG)size;
++                info->AllocationSize.QuadPart = (LONGLONG)size;
++                info->FileAttributes = FILE_ATTRIBUTE_NORMAL;
++                IoStatusBlock->Information = sizeof *info;
++                break;
++            }
++            default:
++                xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
++                    "NtQueryInformationFile: class %d on a disk device", FileInformationClass);
++                return STATUS_NOT_IMPLEMENTED;
++            }
++            IoStatusBlock->Status = STATUS_SUCCESS;
++            return STATUS_SUCCESS;
++        }
++    }
++
+     int fd = w32_handle_fd(FileHandle);
+     if (fd < 0)
+         return STATUS_INVALID_HANDLE;
+@@ -1564,6 +1656,15 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
+     if (!IoStatusBlock || !FileInformation)
+         return STATUS_INVALID_PARAMETER;
+ 
++    /* The emulated disk: only the position changes; the rest is accepted
++     * and ignored, as a device would. */
++    if (xbox_vdisk_part(FileHandle) >= 0) {
++        if (FileInformationClass == XboxFilePositionInformation)
++            xbox_vdisk_set_pos(FileHandle, (uint64_t)((PXBOX_FILE_POSITION_INFORMATION)FileInformation)->CurrentByteOffset.QuadPart);
++        IoStatusBlock->Status = STATUS_SUCCESS;
++        return STATUS_SUCCESS;
++    }
++
+     int fd = w32_handle_fd(FileHandle);
+     if (fd < 0)
+         return STATUS_INVALID_HANDLE;
+@@ -1777,6 +1878,14 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
+         return STATUS_INVALID_PARAMETER;
+     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
+         return STATUS_OBJECT_PATH_NOT_FOUND;
++    if (posix_vdisk_path(host_path) >= 0) {
++        uint64_t size = xbox_vdisk_size(posix_vdisk_path(host_path));
++        memset(FileInformation, 0, sizeof *FileInformation);
++        FileInformation->EndOfFile.QuadPart = (LONGLONG)size;
++        FileInformation->AllocationSize.QuadPart = (LONGLONG)size;
++        FileInformation->FileAttributes = XBOX_FILE_ATTRIBUTE_NORMAL;
++        return STATUS_SUCCESS;
++    }
+     if (stat(host_path, &st) != 0)
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+diff --git a/src/kernel/kernel_path.c b/src/kernel/kernel_path.c
+index 48da7ca..bef9c6c 100644
+--- a/src/kernel/kernel_path.c
++++ b/src/kernel/kernel_path.c
+@@ -231,7 +231,7 @@ const wchar_t *xbox_LastHostPath(void)
+ 
+ /*
+  * The raw disk device, \Device\Harddisk0\Partition0, and the partition
+- * devices after it. Both backends back them with image files in the save dir.
++ * devices after it. Both backends emulate them in memory (kernel_vdisk.c).
+  *
+  * A title opens it to read the Xbox partition table at sector 4 (offset 0x800)
+  * and find the cache partitions behind X:, Y: and Z: -- XAPI's utility-drive
+@@ -744,52 +744,19 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
+     strip_trailing_slash(s_game_dir);
+     strip_trailing_slash(s_save_dir);
+ 
+-    /* The save-side directories and the partition device images, as the
+-     * Win32 backend makes them. Without Partition0.img a title's
+-     * utility-drive mount fails to read the partition table, and a title
+-     * that treats that as fatal quick-reboots. */
++    /* The save-side directories, as the Win32 backend makes them, and the
++     * raw disk devices, emulated in memory (kernel_vdisk.c). */
+     {
+         static const char *subs[] = { "TitleData", "UserData", "Cache",
+                                       "SystemData" };
+         char path[MAX_PATH];
+-        unsigned char sector[512];
+-        int fd;
+ 
+         mkdir_p(s_save_dir);
+         for (int i = 0; i < (int)(sizeof(subs) / sizeof(subs[0])); i++) {
+             snprintf(path, sizeof(path), "%s/%s", s_save_dir, subs[i]);
+             mkdir_p(path);
+         }
+-
+-        snprintf(path, sizeof(path), "%s/Partition0.img", s_save_dir);
+-        fd = open(path, O_WRONLY | O_CREAT, 0644);
+-        if (fd >= 0) {
+-            xbox_build_partition_table(sector);
+-            if (pwrite(fd, sector, sizeof(sector), XBOX_PART_TABLE_OFFSET)
+-                    != (ssize_t)sizeof(sector))
+-                xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
+-                         "%s: partition table write failed: %s",
+-                         path, strerror(errno));
+-            close(fd);
+-        } else {
+-            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "%s: %s",
+-                     path, strerror(errno));
+-        }
+-
+-        /* The other partition devices, sized to the table. ftruncate leaves
+-         * a hole on the filesystems this runs on, so the 750 MB cache
+-         * partitions cost nothing until something writes to them. An image
+-         * that is already there keeps its contents; only the size is set. */
+-        for (int part = 1; part <= 5; part++) {
+-            snprintf(path, sizeof(path), "%s/Partition%d.img", s_save_dir, part);
+-            fd = open(path, O_WRONLY | O_CREAT, 0644);
+-            if (fd < 0)
+-                continue;
+-            if (ftruncate(fd, (off_t)(s_part_sectors[part] * 512ull)) != 0)
+-                xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "%s: ftruncate: %s",
+-                         path, strerror(errno));
+-            close(fd);
+-        }
++        xbox_vdisk_init(s_save_dir);
+     }
+ 
+     /* RECOMP_SAVE_DIR: the root for the title's UDATA, TDATA and CACHE,
+@@ -848,10 +815,8 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
+     {
+         int digit = xbox_partition_device_digit(xbox_path);
+         if (digit) {
+-            snprintf(host_path_buf, buf_size, "%s/Partition%c.img",
+-                     s_save_dir, digit);
+-            fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
+-            fflush(stderr);
++            /* Not a host file: kernel_file.c opens it as the emulated device. */
++            snprintf(host_path_buf, buf_size, XBOX_VDISK_PREFIX "%c", digit);
+             return TRUE;
+         }
+     }
+diff --git a/src/kernel/kernel_vdisk.c b/src/kernel/kernel_vdisk.c
+index 05aeb64..73b1306 100644
+--- a/src/kernel/kernel_vdisk.c
++++ b/src/kernel/kernel_vdisk.c
+@@ -1,5 +1,5 @@
+ /*
+- * kernel_vdisk.c -- the hard disk's raw devices, emulated in memory (Win32).
++ * kernel_vdisk.c -- the hard disk's raw devices, emulated in memory.
+  *
+  * \Device\Harddisk0\Partition0 is the whole disk and Partition1-5 are the
+  * partitions behind E:, C:, X:, Y: and Z:. A title opens them as devices: to
+@@ -26,12 +26,15 @@
+  * Existing PartitionN.img files are migrated once: the config sectors are
+  * copied out of Partition0.img and the images are deleted.
+  */
+-#if defined(_WIN32)
+-
+ #include "kernel.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#if !defined(_WIN32)
++#include <fcntl.h>
++#include <unistd.h>
++#include <errno.h>
++#endif
+ 
+ #define VD_PAGE        4096u
+ #define VD_CHUNK_PAGES 1024u
+@@ -68,10 +71,10 @@ static VDISK            s_disk[6];
+ static VD_HANDLE        s_handles[VD_MAX_HANDLES];
+ static CRITICAL_SECTION s_cs;
+ static volatile LONG    s_ready;
+-static WCHAR            s_cfg_path[MAX_PATH];
+-static WCHAR            s_save_dir[MAX_PATH];
++static xbox_host_char   s_cfg_path[MAX_PATH];
++static xbox_host_char   s_save_dir[MAX_PATH];
+ 
+-const wchar_t *xbox_vdisk_save_dir(void) { return s_save_dir; }
++const xbox_host_char *xbox_vdisk_save_dir(void) { return s_save_dir; }
+ static uint8_t          s_cfg_saved[VD_CFG_SIZE];
+ 
+ static void vd_lock(void)
+@@ -137,23 +140,18 @@ static void vd_copy_out(int part, uint64_t off, uint8_t *dst, uint32_t n)
+     }
+ }
+ 
+-/* The config area back to its file, when it changed. */
+-static void vd_save_config(void)
++/* The host's files: a whole small file written (fresh: only when there is none yet), a piece read, one deleted.
++ * vd_write_file returns 1 when every byte is there. */
++#if defined(_WIN32)
++static int vd_write_file(const WCHAR *path, const uint8_t *buf, uint32_t n, int fresh)
+ {
+-    uint8_t now[VD_CFG_SIZE];
+-    HANDLE f;
+     DWORD w = 0;
+-    if (!s_cfg_path[0]) return;
+-    vd_copy_out(0, VD_CFG_OFFSET, now, VD_CFG_SIZE);
+-    if (!memcmp(now, s_cfg_saved, VD_CFG_SIZE)) return;
+-    f = CreateFileW(s_cfg_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+-    if (f == INVALID_HANDLE_VALUE) {
+-        fprintf(stderr, "  [DISK] could not save the drive's config sectors (err=%lu)\n", GetLastError());
+-        return;
+-    }
+-    if (WriteFile(f, now, VD_CFG_SIZE, &w, NULL) && w == VD_CFG_SIZE)
+-        memcpy(s_cfg_saved, now, VD_CFG_SIZE);
++    HANDLE f = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, fresh ? CREATE_NEW : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++    int ok;
++    if (f == INVALID_HANDLE_VALUE) return 0;
++    ok = WriteFile(f, buf, n, &w, NULL) && w == n;
+     CloseHandle(f);
++    return ok;
+ }
+ 
+ static int vd_read_file(const WCHAR *path, uint64_t off, uint8_t *buf, uint32_t n)
+@@ -169,33 +167,85 @@ static int vd_read_file(const WCHAR *path, uint64_t off, uint8_t *buf, uint32_t
+     return (int)got;
+ }
+ 
+-void xbox_vdisk_init(const WCHAR *save_dir)
++static int vd_delete_file(const WCHAR *path) { return DeleteFileW(path) != 0; }
++#define VD_PATH(out, ...) swprintf_s(out, MAX_PATH, __VA_ARGS__)
++#define VD_T(s) L##s
++#define VD_SEP L"\\"
++#define VD_S L"%s"
++#else
++/* Through a second file and a rename: the accounts are in here, and a phone may stop the game at any moment. */
++static int vd_write_file(const char *path, const uint8_t *buf, uint32_t n, int fresh)
++{
++    char tmp[MAX_PATH + 8];
++    int f, ok;
++    if (fresh && access(path, F_OK) == 0) return 0;
++    snprintf(tmp, sizeof tmp, "%s.new", path);
++    f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++    if (f < 0) return 0;
++    ok = write(f, buf, n) == (ssize_t)n && fsync(f) == 0;
++    close(f);
++    if (ok) ok = rename(tmp, path) == 0;
++    if (!ok) unlink(tmp);
++    return ok;
++}
++
++static int vd_read_file(const char *path, uint64_t off, uint8_t *buf, uint32_t n)
++{
++    int f = open(path, O_RDONLY | O_CLOEXEC);
++    ssize_t got;
++    if (f < 0) return -1;
++    memset(buf, 0, n);
++    got = pread(f, buf, n, (off_t)off);
++    close(f);
++    return got < 0 ? 0 : (int)got;
++}
++
++static int vd_delete_file(const char *path) { return unlink(path) == 0; }
++#define VD_PATH(out, ...) snprintf(out, MAX_PATH, __VA_ARGS__)
++#define VD_T(s) s
++#define VD_SEP "/"
++#define VD_S "%s"
++#endif
++
++/* The config area back to its file, when it changed. */
++static void vd_save_config(void)
++{
++    uint8_t now[VD_CFG_SIZE];
++    if (!s_cfg_path[0]) return;
++    vd_copy_out(0, VD_CFG_OFFSET, now, VD_CFG_SIZE);
++    if (!memcmp(now, s_cfg_saved, VD_CFG_SIZE)) return;
++    if (!vd_write_file(s_cfg_path, now, VD_CFG_SIZE, 0))
++        fprintf(stderr, "  [DISK] could not save the drive's config sectors (err=%lu)\n", (unsigned long)GetLastError());
++    else
++        memcpy(s_cfg_saved, now, VD_CFG_SIZE);
++}
++
++void xbox_vdisk_init(const xbox_host_char *save_dir)
+ {
+     uint8_t table[512], cfg[VD_CFG_SIZE];
+-    WCHAR img[MAX_PATH];
++    xbox_host_char img[MAX_PATH];
+     const char *ov = getenv("RECOMP_DISK_CONFIG");
+     int p, have, removed = 0;
+ 
+     vd_lock();
+-    wcscpy_s(s_save_dir, MAX_PATH, save_dir);
++    VD_PATH(s_save_dir, VD_S, save_dir);
+     if (ov && ov[0])
++#if defined(_WIN32)
+         MultiByteToWideChar(CP_UTF8, 0, ov, -1, s_cfg_path, MAX_PATH);
++#else
++        VD_PATH(s_cfg_path, VD_S, ov);
++#endif
+     else
+-        swprintf_s(s_cfg_path, MAX_PATH, L"%s\\DiskConfig.bin", save_dir);
++        VD_PATH(s_cfg_path, VD_S VD_SEP VD_T("DiskConfig.bin"), save_dir);
+ 
+     xbox_build_partition_table(table);
+     vd_copy_in(0, 0x800, table, sizeof table);
+ 
+     have = vd_read_file(s_cfg_path, 0, cfg, VD_CFG_SIZE) >= 0;
+     /* One-time move from the old image: its config sectors, then the images. */
+-    swprintf_s(img, MAX_PATH, L"%s\\Partition0.img", save_dir);
++    VD_PATH(img, VD_S VD_SEP VD_T("Partition0.img"), save_dir);
+     if (!have && vd_read_file(img, VD_CFG_OFFSET, cfg, VD_CFG_SIZE) > 0) {
+-        HANDLE f = CreateFileW(s_cfg_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+-        DWORD w = 0;
+-        if (f != INVALID_HANDLE_VALUE) {
+-            have = WriteFile(f, cfg, VD_CFG_SIZE, &w, NULL) && w == VD_CFG_SIZE;
+-            CloseHandle(f);
+-        }
++        have = vd_write_file(s_cfg_path, cfg, VD_CFG_SIZE, 1);
+         if (have)
+             fprintf(stderr, "  [DISK] moved the drive's config sectors out of Partition0.img\n");
+         else
+@@ -206,8 +256,8 @@ void xbox_vdisk_init(const WCHAR *save_dir)
+     }
+     if (have) {
+         for (p = 0; p <= 5; p++) {
+-            swprintf_s(img, MAX_PATH, L"%s\\Partition%d.img", save_dir, p);
+-            if (DeleteFileW(img)) removed++;
++            VD_PATH(img, VD_S VD_SEP VD_T("Partition%d.img"), save_dir, p);
++            if (vd_delete_file(img)) removed++;
+         }
+         if (removed)
+             fprintf(stderr, "  [DISK] removed %d old partition image(s) from the save folder\n", removed);
+@@ -318,4 +368,3 @@ int xbox_vdisk_set_pos(HANDLE h, uint64_t pos)
+     return v != NULL;
+ }
+ 
+-#endif /* _WIN32 */
+-- 
+2.56.1.windows.1
+

@@ -1,0 +1,232 @@
+From c95b7f0b58527845581c0203351a916494fc428c Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH 54/57] pb_exec: the real fence, methods 12-14 and the draws a
+ back end cannot take
+
+---
+ src/kernel/nv2a_backend.h |   6 ++
+ src/kernel/nv2a_pb_exec.c | 131 ++++++++++++++++++++++++++++++++++----
+ 2 files changed, 126 insertions(+), 11 deletions(-)
+
+diff --git a/src/kernel/nv2a_backend.h b/src/kernel/nv2a_backend.h
+index 2c2f636..72ea3b4 100644
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -189,5 +189,11 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
+  * ponytail: the title supplies the address instead of the executor resolving
+  * the semaphore context DMA object through RAMIN. */
+ void nv2a_pb_set_semaphore_target(uint32_t guest_va);
++/* The same, for a title whose device is made later: the guest VA of its device pointer and the offset in the device of
++ * the semaphore's pointer (0x30 for XDK D3D), followed at each release. */
++void nv2a_pb_set_semaphore_chain(uint32_t device_ptr_va, uint32_t get_ptr_off);
++/* XDK D3D's table of pending pushbuffer fixups (offset in the device) and the count of them in flight: the executor then
++ * runs the software methods 12 to 14 itself (nv2a_pb_exec.c, run_fixups). */
++void nv2a_pb_set_fixups(uint32_t device_ptr_va, uint32_t table_off, uint32_t count_off);
+ 
+ #endif /* NV2A_BACKEND_H */
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index bae3e82..9a1544a 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -387,7 +387,82 @@ static float reg_f(uint32_t method)
+ 
+ /* Where BACK_END_WRITE_SEMAPHORE_RELEASE lands; see nv2a_backend.h. */
+ static uint32_t s_sem_va;
++static uint32_t s_sem_dev_ptr, s_sem_get_ptr;
+ void nv2a_pb_set_semaphore_target(uint32_t guest_va) { s_sem_va = guest_va; }
++void nv2a_pb_set_semaphore_chain(uint32_t device_ptr_va, uint32_t get_ptr_off)
++{
++    s_sem_dev_ptr = device_ptr_va;
++    s_sem_get_ptr = get_ptr_off;
++}
++static uint32_t s_fix_table, s_fix_count;
++void nv2a_pb_set_fixups(uint32_t device_ptr_va, uint32_t table_off, uint32_t count_off)
++{
++    s_sem_dev_ptr = device_ptr_va;
++    s_fix_table = table_off;
++    s_fix_count = count_off;
++}
++
++/* What XDK D3D's interrupt handler does for the software methods 12 to 14, sent by RunPushBuffer when the recorded
++ * pushbuffer is still in use: write its return JUMP, and its fixups, now that the GPU has come this far. Done here
++ * rather than by the interrupt: the title is often spinning on the GPU at this moment, at no point where it could take
++ * one, and each such wait was 250 ms.
++ *
++ *   entry: +0 return address (0x20000000: has fixups, 0x40000000: in use, 0x80000000: from the ring's table)
++ *          +4 next entry, -1 once done, which D3D's cmpxchg looks at to add one   +8 where the JUMP goes
++ *          +C fixups { size, offset, bytes } ending in size -1                    +10 the pushbuffer they go into
++ *   12, 14: param >> 5 is the entry's address; 13: its index in the device's table; 12 and 13 count one down */
++static int run_fixups(uint32_t param)
++{
++    uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
++    uint32_t id = param & 0x1Fu, dev, e, n;
++#define FIX_OK(a, len) ((a) >= 0x10000u && ((a) < 0x04000000u - (len) || ((a) >= 0x80000000u && (a) < 0x84000000u - (len))))
++#define FIX32(a) (*(volatile uint32_t *)(mem + (a)))
++    if (!s_fix_table || id < 12u || id > 14u)
++        return 0;
++    dev = FIX32(s_sem_dev_ptr);
++    if (!FIX_OK(dev, 0x3000u))
++        return 0;
++    e = id == 13u ? dev + s_fix_table + (param >> 5) * 20u : 0x80000000u | (param >> 5);
++    if (id != 14u)
++        InterlockedDecrement((volatile LONG *)(mem + dev + s_fix_count));
++    for (n = 0; n < 4096u && FIX_OK(e, 20u); n++) {
++        uint32_t ret = FIX32(e), at = FIX32(e + 8), next;
++        if (!FIX_OK(at, 4u))
++            break;
++        FIX32(at) = (ret & 0x0FFFFFFFu) + 1u;
++        if (ret & 0x20000000u) {
++            uint32_t src = FIX32(e + 12), base = FIX32(e + 16), size, k;
++            for (k = 0; k < 65536u && FIX_OK(src, 8u) && (size = FIX32(src)) != 0xFFFFFFFFu; k++) {
++                uint32_t dst = base + FIX32(src + 4);
++                if (size > 0x400000u || !FIX_OK(src + 8, size + 4u) || !FIX_OK(dst, size))
++                    break;
++                memcpy(mem + dst, mem + src + 8, size);
++                src += 8 + size;
++            }
++        }
++        next = (uint32_t)InterlockedExchange((volatile LONG *)(mem + e + 4), -1);
++        if (ret & 0x80000000u)
++            FIX32(e) = ret & ~0x40000000u;
++        if (next + 1u <= 1u)
++            break;
++        e = next;
++    }
++#undef FIX32
++#undef FIX_OK
++    return 1;
++}
++static uint32_t semaphore_va(void)
++{
++    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
++    uint32_t dev, va;
++    if (s_sem_va || !s_sem_dev_ptr)
++        return s_sem_va;
++    dev = *(const volatile uint32_t *)(mem + s_sem_dev_ptr);
++    if (dev < 0x10000u || dev >= 0x08000000u)
++        return 0;
++    va = *(const volatile uint32_t *)(mem + dev + s_sem_get_ptr);
++    return va >= 0x80000000u && va < 0x84000000u && !(va & 3u) ? va : 0;
++}
+ 
+ /* Unhandled methods, ranked. The interesting output is not that something was
+  * skipped but which things dominate, because that is the order to implement
+@@ -3679,6 +3754,27 @@ static int program_batch_to_backend(void)
+     }
+ #undef TRI
+ 
++    {   /* RECOMP_PB_FLAT_LOG=1: flat-shaded triangles whose corners' colours differ. The back ends shade smoothly. */
++        static int flat_log = -1;
++        static uint32_t flat, uneven;
++        if (flat_log < 0)
++            flat_log = getenv("RECOMP_PB_FLAT_LOG") != NULL;
++        if (flat_log && s_reg[0x037C / 4] == 0x1D00u && (mask & 8u)) {
++            uint32_t k = 0, before = uneven;
++            for (i = 0; order[i] != 3; i++)
++                k++;
++            for (i = 0; i + 2 < ntri; i += 3) {
++                const float *c0 = inputs[tris[i] * nin + k];
++                flat++;
++                if (memcmp(c0, inputs[tris[i + 1] * nin + k], 16) || memcmp(c0, inputs[tris[i + 2] * nin + k], 16))
++                    uneven++;
++            }
++            if (uneven != before && (before == 0 || uneven / 10000u != before / 10000u))
++                fprintf(stderr, "[PB] flat shading with uneven colours: %u of %u flat triangles so far (texture %08X, blend %u)%c",
++                        uneven, flat, s_gpu.texs[0].valid ? s_gpu.texs[0].offset : 0u, s_gpu.blend_enable, 10);
++        }
++    }
++
+     if (s_gpu.texs[0].valid)
+         note_texture_use();
+     nv2a_rc_prepare(&s_gpu.rc, &s_rc_program);
+@@ -4678,6 +4774,7 @@ static int transform_context_method(uint32_t method, uint32_t param)
+  * write-1-to-clear). 250 ms without the handler: the interrupt is dropped
+  * anyway and the walk goes on, logged once. RECOMP_PB_SW_INTR=0: the old
+  * no-op. Returns 1 when it raised the interrupt. */
++extern void xbox_Nv2aAckBusyBits(void);
+ int xbox_Nv2aRaiseSoftwareMethod(uint32_t param)
+ {
+     static SRWLOCK lock = SRWLOCK_INIT;
+@@ -4709,6 +4806,10 @@ int xbox_Nv2aRaiseSoftwareMethod(uint32_t param)
+     for (;;) {
+         if (*fifo == 1u)
+             break;
++        /* The handler of the methods that patch a recorded pushbuffer flushes
++         * the write buffer and spins on PFB until the GPU answers; this is the
++         * thread that answers. */
++        xbox_Nv2aAckBusyBits();
+         QueryPerformanceCounter(&now);
+         if ((now.QuadPart - t0.QuadPart) * 1000 / f.QuadPart >= 250) {
+             if (timeouts++ < 5)
+@@ -4716,7 +4817,10 @@ int xbox_Nv2aRaiseSoftwareMethod(uint32_t param)
+                         param & 0x1Fu, param);
+             break;
+         }
+-        Sleep(1);
++        if ((now.QuadPart - t0.QuadPart) * 1000 / f.QuadPart >= 2)
++            Sleep(1);
++        else
++            SwitchToThread();       /* it comes several times a frame: no timer tick of waiting */
+     }
+     InterlockedAnd((volatile LONG *)intr, ~0x00100000);
+     *nsource = 0;
+@@ -4737,13 +4841,16 @@ static int sw_method_interrupt(uint32_t param)
+     static uint32_t ids;                /* bit n: software method n is delivered */
+     if (on < 0) {
+         /* RECOMP_PB_SW_INTR: 0 none; "all"; or a hex mask of method numbers.
+-         * Default: 5 only -- the one D3D sleeps on (BlockOnTime). Delivering
+-         * every method (8, 9 and 13 come several times a frame) took a match
+-         * from 9.6 ms frames to 80 ms; as no-ops they cost nothing visible. */
++         * Default: 5, the one D3D sleeps on (BlockOnTime), and 12 to 14, with
++         * which RunPushBuffer has the return JUMP of a recorded pushbuffer
++         * written once the GPU gets there (run_fixups, when the title gave its
++         * table). Dropped, the JUMP of the run before stays, and the walk
++         * reads on from the wrong place. 8 and 9 write PGRAPH registers
++         * nothing here reads. */
+         const char *e = getenv("RECOMP_PB_SW_INTR");
+         on = !(e && *e == '0');
+         ids = (e && !strcmp(e, "all")) ? 0xFFFFFFFFu
+-            : (e && *e && *e != '0') ? (uint32_t)strtoul(e, NULL, 16) : (1u << 5);
++            : (e && *e && *e != '0') ? (uint32_t)strtoul(e, NULL, 16) : (1u << 5 | 7u << 12);
+     }
+     if (!on || !(ids & (1u << (param & 0x1Fu))))
+         return 0;
+@@ -4755,10 +4862,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
+      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
+      * held 0xFF000000 at times, which put the write outside guest memory). */
+-    if (subch == 0 && method == 0x1D70 && s_sem_va) {
+-        uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+-        *(volatile uint32_t *)(mem + s_sem_va) = param;
+-        return;
++    if (subch == 0 && method == 0x1D70) {
++        uint32_t sem = semaphore_va();
++        if (sem) {
++            *(volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + sem) = param;
++            return;
++        }
+     }
+     if (!s_exec_inited) {
+         s_exec_inited = 1;
+@@ -4857,7 +4966,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+ 
+         if (!r)
+             return;
+-        if (!s_sem_va) {
++        if (!s_sem_va && !s_sem_dev_ptr) {
+             uint32_t va = xbox_Nv2aFenceWordVa();
+ 
+             if (va) {
+@@ -5042,7 +5151,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+         /* Non-zero, it is one of D3D's software methods, which the GPU traps
+          * to D3D's interrupt handler on the console. The swap (method 1) is
+          * paced here (nv2a_flip_hold.h); the others go to the handler. */
+-        if (param && (param & 0x1Fu) != 1u && sw_method_interrupt(param))
++        if (param && (param & 0x1Fu) != 1u && (run_fixups(param) || sw_method_interrupt(param)))
+             return;
+         if (!nv2a_pb_exec_flip_pacing()) {
+             if (!imm_vertex_method(method, param))
+-- 
+2.56.1.windows.1
+

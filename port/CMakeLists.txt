@@ -1,0 +1,70 @@
+# Counter-Strike (Xbox) for Linux and Android. (Windows: ../CMakeLists.txt.)
+#   cmake -S port -B build_linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake_minimum_required(VERSION 3.20)
+project(counterstrikexb C CXX)
+if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "Use clang: -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++")
+endif()
+get_filename_component(CS_ROOT ${CMAKE_CURRENT_SOURCE_DIR} DIRECTORY)
+set(XBOXRECOMP_DIR ${CS_ROOT}/tools/xboxrecomp CACHE PATH "The xboxrecomp toolkit")
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_EXTENSIONS ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(XBOXRECOMP_SDL3 ON CACHE BOOL "" FORCE)
+set(XBOXRECOMP_BUILD_D3D8 OFF CACHE BOOL "" FORCE)
+set(XBOXRECOMP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+# No fused multiply-adds: they round differently, and the consoles of a system link match must compute the same.
+add_compile_options(-ffp-contract=off -fno-strict-aliasing -fno-omit-frame-pointer -fsigned-char)
+add_compile_definitions(_GNU_SOURCE)
+option(CS_RELEASE "Player build" OFF)
+if(CS_RELEASE)
+    add_compile_definitions(CS_RELEASE=1)
+endif()
+
+add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
+
+set(SRC ${CS_ROOT}/src)
+# Pure pipeline output; never edited by hand.
+file(GLOB GEN CONFIGURE_DEPENDS ${SRC}/recomp/gen/*.c)
+if(NOT GEN)
+    message(FATAL_ERROR "src/recomp/gen is empty; run scripts/pipeline.py")
+endif()
+set(CS_INCLUDES include ${SRC} ${SRC}/recomp ${SRC}/recomp/gen ${CS_ROOT}/installer
+    ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/src/usb ${XBOXRECOMP_DIR}/src/kernel ${XBOXRECOMP_DIR}/src/input)
+
+add_library(game_code STATIC ${GEN})
+target_compile_options(game_code PRIVATE -O2 -w -fms-extensions)
+target_compile_definitions(game_code PRIVATE RECOMP_REG_PROMOTE)
+target_include_directories(game_code PRIVATE ${CS_INCLUDES})
+
+set(CS_SOURCES
+    ${SRC}/recomp_manual.c ${SRC}/cs_gpu.c ${SRC}/cs_kernel.c ${SRC}/cs_account.c ${SRC}/cs_launch.c
+    ${SRC}/cs_settings.c ${SRC}/cs_overlay.c ${SRC}/cs_ui.c ${SRC}/cs_keys.c ${SRC}/cs_content.c ${SRC}/cs_mouse.c ${SRC}/cs_bot.c
+    ${SRC}/cs_wide.c ${SRC}/cs_voice.c ${SRC}/cs_vsh_hlsl.c ${SRC}/cs_rc_hlsl.c
+    src/main_posix.c src/render_null.c src/diag_posix.c src/window.c
+    src/share_none.c src/mouse.c src/firstrun_posix.c
+    ${SRC}/cs_vk.c ${SRC}/cs_texture_pack.c ${SRC}/vk/vk_core.c ${SRC}/vk/vk_bc.c ${SRC}/vk/vk_cache.c ${SRC}/vk/vk_output.c
+    src/win_extra.c src/user.c src/gdi.c src/proc.c)
+option(CS_TEST_BOT "Test build with the bot (src/cs_bot.c)" OFF)
+if(CS_TEST_BOT)
+    set_property(SOURCE ${SRC}/cs_bot.c ${SRC}/recomp_manual.c ${SRC}/cs_overlay.c APPEND PROPERTY COMPILE_DEFINITIONS CS_TEST_BOT)
+endif()
+# HLSL to SPIR-V: the system's glslang. Apart from the rest, whose 16-bit wchar_t C++'s library does not have.
+find_path(GLSLANG_INC glslang/Public/ShaderLang.h REQUIRED)
+find_library(VULKAN_LIB vulkan REQUIRED)
+add_library(vk_hlsl STATIC ${SRC}/vk/vk_hlsl.cpp)
+target_compile_options(vk_hlsl PRIVATE -O2 -Wno-everything)
+target_compile_definitions(vk_hlsl PRIVATE ENABLE_HLSL=1)
+target_include_directories(vk_hlsl PRIVATE ${GLSLANG_INC} ${GLSLANG_INC}/glslang)
+set(GLSLANG_LIBS)
+foreach(L glslang HLSL SPIRV glslang-default-resource-limits MachineIndependent OGLCompiler GenericCodeGen OSDependent SPIRV-Tools-opt SPIRV-Tools)
+    find_library(LIB_${L} ${L})
+    if(LIB_${L})
+        list(APPEND GLSLANG_LIBS ${LIB_${L}})
+    endif()
+endforeach()
+add_executable(counterstrikexb ${CS_SOURCES})
+target_compile_options(counterstrikexb PRIVATE -O2 -fms-extensions -fshort-wchar -Wno-everything)
+target_include_directories(counterstrikexb PRIVATE ${CS_INCLUDES})
+target_link_libraries(counterstrikexb PRIVATE -Wl,--start-group game_code xboxrecomp -Wl,--end-group
+    vk_hlsl ${GLSLANG_LIBS} ${VULKAN_LIB} z pthread m dl)

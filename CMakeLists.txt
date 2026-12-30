@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 # Counter-Strike (Xbox) static recompilation -- clean restart (CS2).
 # Toolkit: private clone at tools/xboxrecomp pinned in dependencies.json.
-project(cs2_xbox_recomp C)
+project(cs2_xbox_recomp C CXX)
 
 if(MSVC)
     # The toolkit builds its libraries with /O2 even in Debug; /RTC1 conflicts.
@@ -31,20 +31,42 @@ set(XBOXRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools/xboxrecomp" CACHE PATH "xb
 if(NOT EXISTS "${XBOXRECOMP_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "xboxrecomp missing at ${XBOXRECOMP_DIR}; run scripts/setup.ps1")
 endif()
-# SDL3 for PlayStation and other non-Xbox controllers (Xbox ones stay on
-# XInput): the pinned release in dependencies.json, unpacked into .deps by
+# SDL3 for the controllers: the pinned release in dependencies.json, unpacked into .deps by
 # scripts/setup.ps1. The toolkit needs only its headers; SDL3.dll goes beside
-# the game, which loads it at run time and reads XInput alone without it.
+# the game, which loads it at run time.
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/dependencies.json" CS_DEPS_JSON)
 string(JSON CS_SDL3_VERSION GET "${CS_DEPS_JSON}" sdl3 version)
 set(CS_SDL3_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.deps/SDL3-${CS_SDL3_VERSION}")
 if(EXISTS "${CS_SDL3_DIR}/include/SDL3/SDL.h")
     set(RECOMP_SDL3_INCLUDE_DIR "${CS_SDL3_DIR}/include" CACHE PATH "" FORCE)
 else()
-    message(WARNING "SDL3 ${CS_SDL3_VERSION} missing at ${CS_SDL3_DIR}; run scripts/setup.ps1 (Xbox controllers only)")
-    set(RECOMP_SDL3_INCLUDE_DIR "" CACHE PATH "" FORCE)
+    message(FATAL_ERROR "SDL3 ${CS_SDL3_VERSION} missing at ${CS_SDL3_DIR}; run scripts/setup.ps1")
 endif()
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
+
+# The Vulkan renderer (src/cs_vk.c on src/vk). Vulkan itself is loaded at run time (volk), so a PC without it starts with
+# Direct3D 11; glslang turns the shaders written while playing into SPIR-V. All three pinned in dependencies.json.
+foreach(D volk/volk.c Vulkan-Headers/include/vulkan/vulkan.h glslang/CMakeLists.txt)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/${D}")
+        message(FATAL_ERROR ".deps/${D} is missing; run scripts/setup.ps1")
+    endif()
+endforeach()
+set(ENABLE_HLSL ON CACHE BOOL "" FORCE)
+set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
+set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+add_subdirectory(.deps/glslang ${CMAKE_BINARY_DIR}/glslang EXCLUDE_FROM_ALL)
+add_library(cs_vulkan STATIC src/vk/vk_core.c src/vk/vk_bc.c src/vk/vk_cache.c src/vk/vk_output.c .deps/volk/volk.c)
+target_include_directories(cs_vulkan PRIVATE src/vk/win PUBLIC .deps/volk .deps/Vulkan-Headers/include)
+target_compile_definitions(cs_vulkan PRIVATE VK_USE_PLATFORM_WIN32_KHR _CRT_SECURE_NO_WARNINGS PUBLIC VK_NO_PROTOTYPES)
+target_compile_options(cs_vulkan PRIVATE /std:c11 /experimental:c11atomics /FIvolk.h /W1 /we4013)
+add_library(cs_vk_hlsl STATIC src/vk/vk_hlsl.cpp)
+target_compile_definitions(cs_vk_hlsl PRIVATE ENABLE_HLSL=1 _CRT_SECURE_NO_WARNINGS)
+target_include_directories(cs_vk_hlsl PRIVATE .deps/Vulkan-Headers/include)
+target_compile_options(cs_vk_hlsl PRIVATE /EHsc /W1)
+target_link_libraries(cs_vk_hlsl PRIVATE glslang SPIRV glslang-default-resource-limits)
+target_link_libraries(cs_vulkan PRIVATE cs_vk_hlsl)
 
 # Pure pipeline output; never edited by hand.
 file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
@@ -57,6 +79,9 @@ set(GAME_SOURCES
     src/recomp_manual.c
     src/cs_gpu.c
     src/cs_d3d11.c
+    src/cs_vk.c
+    src/cs_vk_win.c
+    src/cs_render.c
     src/cs_texture_pack.c
     src/cs_prof.c
     src/cs_vsh_hlsl.c
@@ -72,7 +97,9 @@ set(GAME_SOURCES
     src/cs_frame.c
     src/cs_content.c
     src/cs_mouse.c
+    src/cs_bot.c
     src/cs_wide.c
+    src/cs_voice.c
     installer/tu_apply.c
     resources/cs.rc
 )
@@ -103,7 +130,7 @@ if(CS_ABI_CHECK)
 endif()
 
 add_executable(${PROJECT_NAME} WIN32 ${GAME_SOURCES} ${RECOMP_GEN_SOURCES})
-target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
+target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp cs_vulkan)
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/installer
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -116,9 +143,22 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 )
 target_link_libraries(${PROJECT_NAME} PRIVATE
     d3d11 dxgi dxguid d3dcompiler
-    $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>
     winmm dbghelp
 )
+# The test player (src/cs_bot.c), for watching the game play itself: never in a build for players, so with it the program
+# gets another name, which no installer looks for.
+option(CS_TEST_BOT "Test build with the bot" OFF)
+if(CS_TEST_BOT)
+    set_property(SOURCE src/cs_bot.c src/recomp_manual.c src/cs_overlay.c src/cs_render.c src/cs_vk.c src/cs_d3d11.c src/cs_diag.c APPEND PROPERTY COMPILE_DEFINITIONS CS_TEST_BOT)
+    set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME cs2_bot_test)
+endif()
+# The licences of what the Vulkan renderer builds in, beside the game (the installer ships them).
+file(READ .deps/volk/LICENSE.md CS_LIC_VOLK)
+file(READ .deps/glslang/LICENSE.txt CS_LIC_GLSLANG)
+file(READ .deps/Vulkan-Headers/LICENSE.md CS_LIC_HEADERS)
+file(WRITE ${CMAKE_BINARY_DIR}/Vulkan-LICENSES.txt "volk\n====\n\n${CS_LIC_VOLK}\n\nVulkan-Headers\n==============\n\n${CS_LIC_HEADERS}\n\nglslang\n=======\n\n${CS_LIC_GLSLANG}\n")
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_BINARY_DIR}/Vulkan-LICENSES.txt "$<TARGET_FILE_DIR:${PROJECT_NAME}>/Vulkan-LICENSES.txt")
 if(RECOMP_SDL3_INCLUDE_DIR)
     add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CS_SDL3_DIR}/lib/x64/SDL3.dll" "$<TARGET_FILE_DIR:${PROJECT_NAME}>"

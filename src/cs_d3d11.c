@@ -56,10 +56,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cs_gpu.h"
 #include "cs_d3d11.h"
+#include "cs_dx11.h"
 #include "cs_diag.h"
 #include "cs_texture_pack.h"
 #include "cs_settings.h"
+#include "cs_voice.h"
 #include "cs_overlay.h"
 #include "cs_launch.h"
 #include "cs_wide.h"
@@ -831,32 +834,44 @@ static void release_texture(TexEnt *entry)
     SAFE_REL(entry->tex);
 }
 
+/* A hi-res replacement as a texture, on the pack's loading thread (the device is free-threaded); the view is what it hands
+ * over, and holds the texture. */
+static void *pack_make(const CsPackImage *im)
+{
+    D3D11_TEXTURE2D_DESC d;
+    D3D11_SUBRESOURCE_DATA lv[CS_PACK_MAX_MIPS];
+    ID3D11Texture2D *tex = NULL;
+    ID3D11ShaderResourceView *srv = NULL;
+    unsigned i;
+    memset(&d, 0, sizeof d); memset(lv, 0, sizeof lv);
+    d.Width = im->width; d.Height = im->height; d.MipLevels = im->levels; d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_BC7_UNORM; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_IMMUTABLE;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    for (i = 0; i < im->levels; i++) { lv[i].pSysMem = im->data + im->offset[i]; lv[i].SysMemPitch = im->pitch[i]; }
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &d, lv, &tex))) return NULL;
+    if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)tex, NULL, &srv))) srv = NULL;
+    ID3D11Texture2D_Release(tex);
+    return srv;
+}
+static void pack_free(void *made) { ID3D11ShaderResourceView_Release((ID3D11ShaderResourceView *)made); }
+
 /* The hi-res replacement for this texture, if it has finished loading: swap it in. */
 static void pack_poll(TexEnt *e)
 {
-    ID3D11Texture2D *tex = NULL;
-    ID3D11ShaderResourceView *srv = NULL;
-    size_t bytes = 0;
+    CsPackImage im;
     int r;
     if (!e->pack_req) return;
     if (!s_hires) { e->pack_req = 0; return; }
-    r = cs_pack_take(e->pack_req, s_pack_bytes < CS_PACK_BUDGET ? CS_PACK_BUDGET - s_pack_bytes : 0, &tex, &srv, &bytes);
+    r = cs_pack_take(e->pack_req, s_pack_bytes < CS_PACK_BUDGET ? CS_PACK_BUDGET - s_pack_bytes : 0, &im);
     if (r == 0) return;
     e->pack_req = 0;
     if (r == 1) {
         s_pack_bytes -= e->replacement_bytes;
         SAFE_REL(e->srv);
         SAFE_REL(e->tex);
-        e->tex = tex; e->srv = srv; e->replacement_bytes = bytes;
-        s_pack_bytes += bytes;
-    }
-}
-
-static int pack_source_format(unsigned color)
-{
-    switch (color) {
-    case 0x06: case 0x07: case 0x0c: case 0x0e: case 0x0f: case 0x3a: case 0x3c: return 1;
-    default: return 0;
+        e->srv = (ID3D11ShaderResourceView *)im.made; e->replacement_bytes = im.bytes;
+        ID3D11ShaderResourceView_GetResource(e->srv, (ID3D11Resource **)&e->tex);
+        s_pack_bytes += im.bytes;
     }
 }
 
@@ -937,9 +952,10 @@ static ID3D11ShaderResourceView *get_tex(const Nv2aTexture *t, int *opaque, int 
         memset(ne, 0, sizeof *ne);
         /* The original is decoded and drawn now; a hi-res replacement loads in
          * the background and pack_poll swaps it in when it is there. */
-        try_pack = s_hires && pack_source_format(t->color) && cs_pack_enabled() && s_pack_bytes < CS_PACK_BUDGET;
+        try_pack = s_hires && cs_pack_source_format(t->color) && cs_pack_enabled() && s_pack_bytes < CS_PACK_BUDGET;
+        if (try_pack) cs_pack_maker(pack_make, pack_free);
         if (try_pack)
-            req = cs_pack_request(s_dev, t->color, t->width, t->height, mem + t->offset, n);
+            req = cs_pack_request(t->color, t->width, t->height, mem + t->offset, n);
 
         argb = malloc((size_t)t->width * t->height * 4);
         if (!argb) return s_white_srv;
@@ -1000,7 +1016,7 @@ static ID3D11ShaderResourceView *get_tex(const Nv2aTexture *t, int *opaque, int 
             for (k = 0; k < np; k++) argb[k] |= 0xFF000000u;
         }
         if (try_pack && !req)
-            req = cs_pack_request(s_dev, CS_PACK_DECODED_BGRA, t->width, t->height, argb,
+            req = cs_pack_request(CS_PACK_DECODED_BGRA, t->width, t->height, argb,
                                   (size_t)t->width * t->height * 4);
         memset(&td, 0, sizeof td);
         td.Width = t->width; td.Height = t->height; td.MipLevels = td.ArraySize = 1;
@@ -1372,9 +1388,7 @@ static void wide_place(Rt *rt, float lo, float hi, float top, const Nv2aTexture 
     /* a menu (no 3D this frame or the last, or a 4:3 menu picture): kept together, 4:3 in the middle */
     else if ((rt->framemenu && rt->framemenu >= s_frame) || rt->frame3d < s_frame) off = (W - 640.0f) * 0.5f;
     else if (top >= 0.75f) off = (W - 640.0f) * 0.5f;  /* the bottom row (health .. ammo): its 4:3 spacing, in the middle */
-    else if (hi <= 640.0f * 0.40f) off = 0.0f;         /* the HUD's left part (radar, icons): to the left edge */
-    else if (lo >= 640.0f * 0.60f) off = W - 640.0f;   /* its right part: to the right edge */
-    else off = (W - 640.0f) * 0.5f;                    /* the rest: the middle */
+    else off = (W - 640.0f) * 0.5f * (float)(1 + cs_wide_anchor(s_frame, lo, hi, top, t ? t->offset : 0));   /* the HUD's edges to the screen's */
     *xs = 1.0f / s_wide_k;
     *xo = off / s_wide_k;
     if (s_wide_trace_left > 0 && s_frame >= s_wide_trace_at) {
@@ -1392,12 +1406,12 @@ static const Nv2aTexture *batch_tex(const Nv2aBatch *b)
 
 /* The CPU path's batches: screen space when every vertex has w 1 (a w of 0
  * draws as 1, as in cs_vsh_hlsl.c); anything in perspective is 3D. */
-static void wide_2d(Rt *rt, const Nv2aBatch *b, float *xs, float *xo, int *bars)
+static void wide_2d(Rt *rt, const Nv2aBatch *b, float *xs, float *xo, float *ys, float *yo, int *bars)
 {
-    float lo = 1e30f, hi = -1e30f, top = 1e30f, px;
+    float lo = 1e30f, hi = -1e30f, top = 1e30f, low = -1e30f, px, k, o;
     uint32_t i;
-    *xs = 1.0f; *xo = 0.0f; *bars = 0;
-    if (!rt->wide || !b->count) return;
+    *xs = *ys = 1.0f; *xo = *yo = 0.0f; *bars = 0;
+    if (!b->count) return;
     for (i = 0; i < b->count; i++)
         if (!isinf(b->vertices[i].rhw) && fabsf(b->vertices[i].rhw - 1.0f) > 1e-5f) { rt->frame3d = s_frame + 1; return; }
     px = (float)rt->w / 640.0f;                        /* real pixels per title pixel (anti-aliasing) */
@@ -1406,9 +1420,15 @@ static void wide_2d(Rt *rt, const Nv2aBatch *b, float *xs, float *xo, int *bars)
         if (x < lo) lo = x;
         if (x > hi) hi = x;
         if (b->vertices[i].y < top) top = b->vertices[i].y;
+        if (b->vertices[i].y > low) low = b->vertices[i].y;
     }
-    wide_place(rt, lo, hi, top / (float)rt->h, batch_tex(b), xs, xo, bars);
+    if (rt->wide) wide_place(rt, lo, hi, top / (float)rt->h, batch_tex(b), xs, xo, bars);
+    if (*xs == 1.0f) {
+        cs_edge_fit(lo, hi, 640.0f, (float)rt->tw / 640.0f, s_msaa, &k, &o);
+        *xs = k; *xo = o;
+    }
     *xo *= px;
+    cs_edge_fit(top, low, (float)rt->h, (float)rt->th / (float)rt->h, s_msaa, ys, yo);
 }
 
 static void cs_draw(const Nv2aSurface *s, const Nv2aBatch *b)
@@ -1433,7 +1453,7 @@ static void cs_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11Buffer *rcbuf = NULL;
     ID3D11ShaderResourceView *srvs[4];
     ID3D11SamplerState *smps[4];
-    float wxs = 1.0f, wxo = 0.0f;
+    float wxs = 1.0f, wxo = 0.0f, wys = 1.0f, wyo = 0.0f;
     int wbars = 0;
 
     if (!cs_ready() || !b->count) return;
@@ -1472,7 +1492,7 @@ static void cs_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     if (FAILED(MAP_W(vb, s_vb_off == 0 ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE, &m)))
         return;
     dst = (Nv2aVertex *)((uint8_t *)m.pData + s_vb_off);
-    wide_2d(rt, b, &wxs, &wxo, &wbars);
+    wide_2d(rt, b, &wxs, &wxo, &wys, &wyo, &wbars);
     for (i = 0; i + 2 < b->count; i += 3) {
         const Nv2aVertex *v = &b->vertices[i];
         float area;
@@ -1494,6 +1514,10 @@ static void cs_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         if (wxs != 1.0f) {
             int k;
             for (k = 0; k < 3; k++) dst[kept + k].x = dst[kept + k].x * wxs + wxo;
+        }
+        if (wys != 1.0f) {
+            int k;
+            for (k = 0; k < 3; k++) dst[kept + k].y = dst[kept + k].y * wys + wyo;
         }
         /* Workaround for toolkit diffuse.a=0, remove when patch 0005 lands.
          * World batches combine T0.a * V0.a; zero V0.a fails GREATER/127 /
@@ -1811,6 +1835,39 @@ static void dump_rt_bmp(const Rt *rt, const char *dir)
 
 /* Called by the executor at FLIP_STALL, just before it snapshots guest memory
  * for the window: finish the GPU work and write every drawn target back. */
+/* The game's exposure picture (cs_gpu_give_back), a frame or two late rather than waited for. */
+static void give_back(void)
+{
+    static struct { ID3D11Texture2D *t; UINT tw, th; uint32_t va, pitch, w, h; int out; } q[3];
+    static unsigned next;
+    unsigned k;
+    int i;
+    for (k = 0; k < 3; k++) {                   /* the oldest first */
+        D3D11_MAPPED_SUBRESOURCE m;
+        i = (int)((next + k) % 3);
+        if (!q[i].out || FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)q[i].t, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) continue;
+        cs_gpu_give_back(q[i].va, q[i].pitch, q[i].w, q[i].h, (const uint8_t *)m.pData, m.RowPitch, q[i].tw, q[i].th, 0);
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)q[i].t, 0);
+        q[i].out = 0;
+    }
+    for (i = 0; i < MAX_RT; i++) {
+        Rt *r = &s_rt[i];
+        k = next % 3;
+        if (!r->tex || r->bpp != 1 || !r->dirty || q[k].out) continue;
+        if (!q[k].t || q[k].tw != r->tw || q[k].th != r->th) {
+            D3D11_TEXTURE2D_DESC td;
+            SAFE_REL(q[k].t);
+            ID3D11Texture2D_GetDesc(r->tex, &td);
+            td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &q[k].t))) { q[k].t = NULL; return; }
+            q[k].tw = r->tw; q[k].th = r->th;
+        }
+        rt_resolve(r);
+        ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)q[k].t, (ID3D11Resource *)r->tex);
+        q[k].va = r->rawva; q[k].pitch = r->pitch; q[k].w = r->w; q[k].h = r->h; q[k].out = 1;
+        next++;
+    }
+}
 static void cs_present_sync(void)
 {
     int i, nrb = 0, readi[MAX_RT];
@@ -1822,6 +1879,7 @@ static void cs_present_sync(void)
     int dumping = 0;
     if (!s_inited || s_failed) return;
     s_sig_valid = 0;
+    give_back();
     if (dump_dir == (const char *)-1) dump_dir = getenv("RECOMP_CS_DUMP");
     if (dump_dir) {
         char flag[MAX_PATH];
@@ -1999,7 +2057,7 @@ static void gpu_timer_flip(void)
 }
 
 /* Flips presented so far: the freeze watch (cs_diag.c) sees the game is alive while this moves. */
-unsigned cs_d3d11_frames(void) { return s_frame; }
+unsigned cs_dx11_frames(void) { return s_frame; }
 
 static void cs_flip(void)
 {
@@ -2161,12 +2219,12 @@ static ID3D11VertexShader *gv_shader(const Nv2aProgramDraw *p)
  * Its vertices are run on the CPU: w 1 (or 0, drawn as 1) for all of them is
  * 2D, and *lo..*hi its x range in title pixels; anything in perspective has w
  * the distance. Big batches are taken as 3D after their first few vertices. */
-static int program_2d(const Nv2aProgramDraw *p, float aa_x, float *lo, float *hi, float *top)
+static int program_2d(const Nv2aProgramDraw *p, float aa_x, float *lo, float *hi, float *top, float *low)
 {
     float in[NV2A_VSH_INPUTS][4];
     Nv2aVshOutput o;
     uint32_t nin = 0, k, v;
-    *lo = 1e30f; *hi = -1e30f; *top = 1e30f;
+    *lo = 1e30f; *hi = -1e30f; *top = 1e30f; *low = -1e30f;
     for (k = 0; k < 16; k++) nin += (p->input_mask >> k) & 1u;
     if (!nin || !p->vertex_count) return 0;
     for (v = 0; v < p->vertex_count; v++) {
@@ -2180,6 +2238,7 @@ static int program_2d(const Nv2aProgramDraw *p, float aa_x, float *lo, float *hi
         if (o.pos[0] * aa_x < *lo) *lo = o.pos[0] * aa_x;
         if (o.pos[0] * aa_x > *hi) *hi = o.pos[0] * aa_x;
         if (o.pos[1] < *top) *top = o.pos[1];
+        if (o.pos[1] > *low) *low = o.pos[1];
     }
     *lo /= aa_x; *hi /= aa_x;     /* logical pixels are title pixels */
     return 1;
@@ -2198,7 +2257,7 @@ static int cs_draw_program(const Nv2aSurface *s, const Nv2aBatch *b, const Nv2aP
     Rt *rt;
     Ds *ds;
     int use_rc, cull, wbars = 0;
-    float wxs = 1.0f, wxo = 0.0f;
+    float wxs = 1.0f, wxo = 0.0f, wys = 1.0f, wyo = 0.0f;
 
     if (s_gv_ready < 0) {
         const char *e = getenv("RECOMP_CS_GPU_VSH");
@@ -2217,10 +2276,13 @@ static int cs_draw_program(const Nv2aSurface *s, const Nv2aBatch *b, const Nv2aP
     if (!(vs = gv_shader(p))) { st_gv_fallback++; return 0; }
     rt = get_rt(s);
     if (!rt) return 1;
-    if (rt->wide) {                                  /* widescreen: 2D keeps its shape (wide_place) */
-        float lo, hi, top;
-        if (program_2d(p, 1.0f, &lo, &hi, &top))
-            wide_place(rt, lo, hi, top * (float)(s->aa_sy ? s->aa_sy : 1) / (float)rt->h, batch_tex(b), &wxs, &wxo, &wbars);
+    {                                                /* 2D: widescreen keeps its shape (wide_place), full pictures reach the edge */
+        float lo, hi, top, low, ax = (float)(s->aa_sx ? s->aa_sx : 1), ay = (float)(s->aa_sy ? s->aa_sy : 1);
+        if (program_2d(p, 1.0f, &lo, &hi, &top, &low)) {
+            if (rt->wide) wide_place(rt, lo, hi, top * ay / (float)rt->h, batch_tex(b), &wxs, &wxo, &wbars);
+            if (wxs == 1.0f) cs_edge_fit(lo, hi, (float)rt->w / ax, (float)rt->tw * ax / (float)rt->w, s_msaa, &wxs, &wxo);
+            cs_edge_fit(top, low, (float)rt->h / ay, (float)rt->th * ay / (float)rt->h, s_msaa, &wys, &wyo);
+        }
         else rt->frame3d = s_frame + 1;
     }
     ds = get_ds(s, r->zeta_va);
@@ -2254,7 +2316,7 @@ static int cs_draw_program(const Nv2aSurface *s, const Nv2aBatch *b, const Nv2aP
     g.aa[0] = (float)(s->aa_sx ? s->aa_sx : 1); g.aa[1] = (float)(s->aa_sy ? s->aa_sy : 1);
     s_fr_gv++; if (p->fog_enable) s_fr_fog++;
     g.fog_en = p->fog_enable; g.fog_mode = p->fog_mode; g.fog_p[0] = p->fog_param[0]; g.fog_p[1] = p->fog_param[1];
-    g.wx[0] = wxs; g.wx[1] = wxo;
+    g.wx[0] = wxs; g.wx[1] = wxo; g.wpad[0] = wys; g.wpad[1] = wyo;
     {
         static GvCb last_g;
         static int have_g;
@@ -2310,7 +2372,9 @@ static ID3D11RenderTargetView *s_bb_rtv;
 static UINT s_bb_w, s_bb_h;
 static int s_tearing;
 static ID3D11VertexShader *s_blit_vs;
-static ID3D11PixelShader *s_blit_ps, *s_blit_ps_a;
+static ID3D11PixelShader *s_blit_ps, *s_blit_ps_a, *s_blit_ps_g;
+static ID3D11Texture2D *s_lut_tex;       /* the output curve (cs_gpu_gamma), 256 x 1 */
+static ID3D11ShaderResourceView *s_lut_srv;
 static ID3D11SamplerState *s_blit_smp;
 static ID3D11BlendState *s_blit_alpha;
 static ID3D11Texture2D *s_ov_tex;
@@ -2325,9 +2389,12 @@ static const char s_blit_hlsl[] =
 "VO vs(uint i : SV_VertexID) { VO o; float2 uv = float2((i << 1) & 2, i & 2); o.uv = uv;\n"
 "  o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
 "float4 ps(VO i) : SV_Target { return float4(t.Sample(s, i.uv).rgb, 1); }\n"
-"float4 ps_a(VO i) : SV_Target { return t.Sample(s, i.uv); }\n";
+"float4 ps_a(VO i) : SV_Target { return t.Sample(s, i.uv); }\n"
+"Texture2D g : register(t1);\n"
+"float4 ps_g(VO i) : SV_Target { float3 u = (saturate(t.Sample(s, i.uv).rgb) * 255.0 + 0.5) / 256.0;\n"
+"  return float4(g.SampleLevel(s, float2(u.r, 0.5), 0).r, g.SampleLevel(s, float2(u.g, 0.5), 0).g, g.SampleLevel(s, float2(u.b, 0.5), 0).b, 1); }\n";
 
-void cs_d3d11_settings_changed(void) { InterlockedExchange(&s_settings_dirty, 1); }
+void cs_dx11_settings_changed(void) { InterlockedExchange(&s_settings_dirty, 1); }
 
 /* The most samples, up to `want`, the card has for both the colour and the depth format. */
 static int msaa_supported(int want)
@@ -2399,7 +2466,16 @@ static int blit_init(void)
         ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &s_blit_ps_a);
         SAFE_REL(b);
     }
+    if (SUCCEEDED(D3DCompile(s_blit_hlsl, sizeof s_blit_hlsl - 1, "blit", NULL, NULL, "ps_g", "ps_4_0", 0, 0, &b, &err))) {
+        ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &s_blit_ps_g);
+        SAFE_REL(b);
+    }
     SAFE_REL(err);
+    memset(&td, 0, sizeof td);
+    td.Width = 256; td.Height = 1; td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_lut_tex)))
+        ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_lut_tex, NULL, &s_lut_srv);
     memset(&sd, 0, sizeof sd);
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -2571,9 +2647,15 @@ static void present_frame(HWND h, uint32_t fb_va, int fresh)
     ID3D11DeviceContext_VSSetShader(s_ctx, s_blit_vs, NULL, 0);
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_blit_smp);
     if (rt) {
+        uint8_t lut[256][4];
+        int curve = s_blit_ps_g && s_lut_srv && cs_gpu_gamma(lut);
         rt_resolve(rt);
+        if (curve) {
+            ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_lut_tex, 0, NULL, lut, 256 * 4, 0);
+            ID3D11DeviceContext_PSSetShaderResources(s_ctx, 1, 1, &s_lut_srv);
+        }
         ID3D11DeviceContext_OMSetBlendState(s_ctx, NULL, NULL, 0xFFFFFFFFu);
-        ID3D11DeviceContext_PSSetShader(s_ctx, s_blit_ps, NULL, 0);
+        ID3D11DeviceContext_PSSetShader(s_ctx, curve ? s_blit_ps_g : s_blit_ps, NULL, 0);
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &rt->srv);
         ID3D11DeviceContext_Draw(s_ctx, 3, 0);
     }
@@ -2667,7 +2749,7 @@ static int pace_hz(void)
     return hz;
 }
 
-int cs_d3d11_pace_hz(void) { return pace_hz(); }
+int cs_dx11_pace_hz(void) { return pace_hz(); }
 
 /* Present every Nth refresh when the rate divides the monitor's (30 on 60 Hz, 60 on 120 Hz, 72 on 144 Hz): the display
  * paces every frame exactly, as the Xbox's presentation interval does, where a timer on top of VSync 1 lets some frames
@@ -2681,7 +2763,7 @@ static UINT pace_interval(void)
     return (UINT)n;
 }
 
-int cs_d3d11_rate_max(void) { return (int)s_rate_max; }
+int cs_dx11_rate_max(void) { return (int)s_rate_max; }
 
 static void rate_max_update(void)
 {
@@ -2721,6 +2803,10 @@ static void frame_cap(void)
     int hz;
     rate_max_update();
     hz = pace_hz();
+    {   static int uncapped = -1;
+        if (uncapped < 0) uncapped = getenv("CS_UNCAPPED") != NULL;     /* tests: as fast as it goes */
+        if (uncapped) { next.QuadPart = 0; return; }
+    }
     if (hz <= 0 || pace_interval()) { next.QuadPart = 0; return; }   /* uncapped, or the display paces it */
     if (!f.QuadPart) QueryPerformanceFrequency(&f);
     if (!timer_res) { timer_res = 1; timeBeginPeriod(1); }
@@ -2760,13 +2846,14 @@ static void cs_window_present(uint32_t fb_va, uint32_t pitch)
     s_presenting = 1;
     present_frame(h, fb_va, 1);
     cs_settings_watch();
+    cs_voice_frame();
     if (InterlockedExchange(&s_settings_dirty, 0)) settings_apply(0);
     frame_cap();
 }
 
 static const Nv2aBackend s_backend = { cs_clear, cs_draw, cs_flip };
 
-void cs_d3d11_init(void)
+void cs_dx11_init(void)
 {
     const char *e = getenv("RECOMP_CS_D3D11");
     if (e && e[0] == '0') {
@@ -2795,3 +2882,31 @@ void cs_d3d11_init(void)
     nv2a_backend_register_with_present_sync(&s_backend, cs_present_sync);
     nv2a_backend_register_program(cs_draw_program);
 }
+
+#ifdef CS_TEST_BOT
+const Nv2aBackend *cs_dx11_twin(Nv2aProgramDrawFn *prog) { *prog = cs_draw_program; return &s_backend; }
+uint32_t *cs_dx11_grab(uint32_t fb_va, unsigned *w, unsigned *h)
+{
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_MAPPED_SUBRESOURCE m;
+    ID3D11Texture2D *st = NULL;
+    Rt *rt = NULL;
+    uint32_t *px = NULL;
+    unsigned i, y;
+    for (i = 0; i < MAX_RT; i++) if (s_rt[i].tex && s_rt[i].va == PHYS(fb_va) && (!rt || s_rt[i].w == 640)) rt = &s_rt[i];
+    if (!rt) return NULL;
+    rt_resolve(rt);
+    ID3D11Texture2D_GetDesc(rt->tex, &td);
+    td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &st))) return NULL;
+    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)st, (ID3D11Resource *)rt->tex);
+    if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) {
+        if ((px = (uint32_t *)malloc((size_t)td.Width * td.Height * 4u)) != NULL)
+            for (y = 0; y < td.Height; y++) memcpy(px + (size_t)y * td.Width, (const uint8_t *)m.pData + (size_t)y * m.RowPitch, td.Width * 4u);
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)st, 0);
+    }
+    ID3D11Texture2D_Release(st);
+    *w = td.Width; *h = td.Height;
+    return px;
+}
+#endif

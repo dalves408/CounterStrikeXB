@@ -1,0 +1,418 @@
+From d3a96c9fe4a03d2afdb138ea0e3d6a70d13ce22d Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH 57/57] apu, video, build: SDL3 in place of SDL2 on POSIX
+ (XBOXRECOMP_SDL3)
+
+---
+ CMakeLists.txt                 |   6 +
+ cmake/sdl3as2/SDL2Config.cmake |  12 ++
+ src/apu/CMakeLists.txt         |   1 +
+ src/apu/apu_sdl2.c             |   7 +-
+ src/apu/apu_sdl3.c             | 248 +++++++++++++++++++++++++++++++++
+ src/d3d/CMakeLists.txt         |   9 +-
+ src/video/CMakeLists.txt       |   4 +-
+ src/video/fb_present_sdl.c     |  14 +-
+ 8 files changed, 294 insertions(+), 7 deletions(-)
+ create mode 100644 cmake/sdl3as2/SDL2Config.cmake
+ create mode 100644 src/apu/apu_sdl3.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6138405..a6f0e52 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -29,6 +29,12 @@ add_compile_definitions(
+ # Platform: Win32/NT type vocabulary + POSIX implementation of generic
+ # Win32 host primitives. Carries no Xbox semantics; provides the foundation
+ # the kernel HLE and the graphics/audio/input layers build on.
++# XBOXRECOMP_SDL3 (POSIX): SDL3 instead of SDL2 for the audio device and the keyboard (the Linux game). The
++# libraries' find_package(SDL2) then finds cmake/sdl3as2, whose SDL2::SDL2 is SDL3.
++option(XBOXRECOMP_SDL3 "POSIX: build the SDL parts on SDL3" OFF)
++if(XBOXRECOMP_SDL3 AND NOT WIN32)
++    set(SDL2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdl3as2" CACHE PATH "SDL2 stand-in on SDL3" FORCE)
++endif()
+ add_subdirectory(src/platform)
+ 
+ # Core: Xbox kernel replacement (memory layout, file I/O, threading, sync)
+diff --git a/cmake/sdl3as2/SDL2Config.cmake b/cmake/sdl3as2/SDL2Config.cmake
+new file mode 100644
+index 0000000..36eadc9
+--- /dev/null
++++ b/cmake/sdl3as2/SDL2Config.cmake
+@@ -0,0 +1,12 @@
++# Stand-in for the SDL2 CMake package when the toolkit is built on SDL3 (-DXBOXRECOMP_SDL3=ON, the Linux game).
++# The toolkit's libraries call find_package(SDL2) and link SDL2::SDL2; here that target is SDL3, with
++# XBOXRECOMP_SDL3=1 so the SDL sources (apu_sdl3.c, keyboard_sdl.c) take their SDL3 code. SDL2 and SDL3 export
++# the same function names with different signatures, so a process links only one of them.
++if(NOT TARGET SDL2::SDL2)
++    find_package(SDL3 REQUIRED CONFIG)
++    add_library(SDL2::SDL2 INTERFACE IMPORTED)
++    set_target_properties(SDL2::SDL2 PROPERTIES
++        INTERFACE_LINK_LIBRARIES SDL3::SDL3
++        INTERFACE_COMPILE_DEFINITIONS XBOXRECOMP_SDL3=1)
++endif()
++set(SDL2_FOUND TRUE)
+diff --git a/src/apu/CMakeLists.txt b/src/apu/CMakeLists.txt
+index 7e96f14..41cbe36 100644
+--- a/src/apu/CMakeLists.txt
++++ b/src/apu/CMakeLists.txt
+@@ -12,6 +12,7 @@ add_library(xbox_apu STATIC
+     apu_mmio_hook.c
+     apu_xaudio2.c
+     apu_sdl2.c
++    apu_sdl3.c          # XBOXRECOMP_SDL3 builds; empty otherwise
+     apu_wav.c
+ )
+ 
+diff --git a/src/apu/apu_sdl2.c b/src/apu/apu_sdl2.c
+index 7eca83d..360f98f 100644
+--- a/src/apu/apu_sdl2.c
++++ b/src/apu/apu_sdl2.c
+@@ -21,7 +21,7 @@
+ #include <string.h>
+ #include "apu_xaudio2.h"
+ 
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(XBOXRECOMP_SDL3)
+ 
+ #include <SDL.h>
+ #include <time.h>
+@@ -156,6 +156,9 @@ void xa2_shutdown(void)
+     g_initialized = 0;
+ }
+ 
++int xa2_channels(void) { return 2; }
++void xa2_set_channels(int channels) { (void)channels; }   /* stereo only here */
++
+ int xa2_is_active(void)
+ {
+     return g_initialized;
+@@ -237,4 +240,4 @@ uint64_t xa2_samples_played(void)
+     return g_samples_queued > queued ? g_samples_queued - queued : 0;
+ }
+ 
+-#endif /* !_WIN32 */
++#endif /* !_WIN32 && !XBOXRECOMP_SDL3 */
+diff --git a/src/apu/apu_sdl3.c b/src/apu/apu_sdl3.c
+new file mode 100644
+index 0000000..d1b228e
+--- /dev/null
++++ b/src/apu/apu_sdl3.c
+@@ -0,0 +1,248 @@
++/**
++ * SDL3 Audio Output Backend (POSIX hosts built with XBOXRECOMP_SDL3)
++ *
++ * The same xa2_* contract as apu_sdl2.c, on SDL3's audio streams: the APU
++ * frame thread hands over one EP period at a time (SDL_PutAudioStreamData),
++ * SDL's device thread pulls from the stream, and the pacer reads how much is
++ * still queued (SDL_GetAudioStreamQueued). The device buffer size is asked
++ * for with SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, the knob SDL3 has instead of
++ * SDL2's SDL_AudioSpec.samples.
++ *
++ * Headless runs (RECOMP_HEADLESS=1) use SDL's "dummy" driver unless
++ * SDL_AUDIODRIVER is already set, as apu_sdl2.c does.
++ */
++
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "apu_xaudio2.h"
++
++#if !defined(_WIN32) && defined(XBOXRECOMP_SDL3)
++
++#include <SDL3/SDL.h>
++#include <time.h>
++
++#define SDLA_SAMPLE_RATE   48000
++#define SDLA_BUF_SAMPLES_DEFAULT 512
++#define SDLA_NUM_BUFS_DEFAULT    4
++#define SDLA_BUF_SAMPLES_MIN     128
++#define SDLA_BUF_SAMPLES_MAX     4096
++#define SDLA_NUM_BUFS_MIN        2
++#define SDLA_NUM_BUFS_MAX        8
++#define SDLA_FRAME_BYTES   (g_channels * (int)sizeof(int16_t))
++
++static SDL_AudioStream *g_stream;
++/* 2, or 6 for the 5.1 speaker setting (FL FR FC LFE BL BR, SDL3's own order). SDL mixes it down on a device with
++ * fewer speakers. A change is made by the thread that writes, between two periods. */
++static int       g_channels = 2;
++static volatile int g_channels_want = 2;
++static int       g_buf_samples = SDLA_BUF_SAMPLES_DEFAULT;
++static int       g_num_bufs    = SDLA_NUM_BUFS_DEFAULT;
++static int       g_initialized;
++static int       g_audio_opened;    /* this backend brought SDL audio up */
++static int       g_frames_written;  /* periods handed to the stream */
++static unsigned  g_underruns;
++static uint64_t  g_samples_queued;  /* samples handed to the stream, ever */
++static int       g_dry;
++static int64_t   g_underrun_logged_ms;
++
++static int env_int(const char *name, int def, int lo, int hi)
++{
++    const char *e = getenv(name);
++    int v;
++    if (!e || !*e) return def;
++    v = atoi(e);
++    if (v < lo) v = lo;
++    if (v > hi) v = hi;
++    return v;
++}
++
++static int64_t now_ms(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++int xa2_init(void)
++{
++    SDL_AudioSpec spec;
++    const char *e, *driver;
++    char frames[16];
++    int dev_frames = 0;
++    SDL_AudioSpec dev_spec;
++
++    if (g_initialized) return 1;
++
++    g_buf_samples = env_int("RECOMP_AUDIO_BUF_SAMPLES", SDLA_BUF_SAMPLES_DEFAULT,
++                            SDLA_BUF_SAMPLES_MIN, SDLA_BUF_SAMPLES_MAX);
++    g_num_bufs = env_int("RECOMP_AUDIO_BUF_COUNT", SDLA_NUM_BUFS_DEFAULT,
++                         SDLA_NUM_BUFS_MIN, SDLA_NUM_BUFS_MAX);
++
++    e = getenv("RECOMP_HEADLESS");
++    if (e && *e && *e != '0')
++        setenv("SDL_AUDIODRIVER", "dummy", 0);
++
++    /* the device buffer, as SDL2's want.samples was: before the device opens */
++    snprintf(frames, sizeof frames, "%d", g_buf_samples);
++    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, frames);
++
++    if (!SDL_WasInit(SDL_INIT_AUDIO)) {
++        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
++            fprintf(stderr, "[SDL3] audio init failed: %s\n", SDL_GetError());
++            return 0;
++        }
++        g_audio_opened = 1;
++    }
++
++    memset(&spec, 0, sizeof spec);
++    spec.freq     = SDLA_SAMPLE_RATE;
++    spec.format   = SDL_AUDIO_S16;
++    g_channels = g_channels_want;
++    spec.channels = g_channels;
++    /* the stream converts to whatever the device takes */
++    g_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
++    if (!g_stream) {
++        fprintf(stderr, "[SDL3] SDL_OpenAudioDeviceStream failed: %s\n", SDL_GetError());
++        if (g_audio_opened) { SDL_QuitSubSystem(SDL_INIT_AUDIO); g_audio_opened = 0; }
++        return 0;
++    }
++    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(g_stream), &dev_spec, &dev_frames) &&
++        dev_frames > 0 && dev_frames != g_buf_samples) {
++        fprintf(stderr, "[SDL3] device buffer is %d frames (asked %d)\n", dev_frames, g_buf_samples);
++        g_buf_samples = dev_frames > SDLA_BUF_SAMPLES_MAX ? SDLA_BUF_SAMPLES_MAX : dev_frames;
++    }
++
++    g_frames_written = 0;
++    g_samples_queued = 0;
++    g_dry = 0;
++    g_initialized = 1;
++    SDL_ResumeAudioStreamDevice(g_stream);
++
++    driver = SDL_GetCurrentAudioDriver();
++    fprintf(stderr, "[SDL3] audio initialized: driver %s (%d Hz %s 16-bit, %d x %d-sample buffers, %.1f ms queued max)%s\n",
++            driver ? driver : "?", SDLA_SAMPLE_RATE, g_channels == 6 ? "5.1" : "stereo", g_num_bufs, g_buf_samples,
++            1000.0 * g_num_bufs * g_buf_samples / SDLA_SAMPLE_RATE,
++            driver && !strcmp(driver, "dummy") ? " [silent: no device output]" : "");
++    return 1;
++}
++
++void xa2_shutdown(void)
++{
++    if (g_stream) {
++        SDL_PauseAudioStreamDevice(g_stream);
++        SDL_ClearAudioStream(g_stream);
++        SDL_DestroyAudioStream(g_stream);
++        g_stream = NULL;
++    }
++    if (g_audio_opened) {
++        SDL_QuitSubSystem(SDL_INIT_AUDIO);
++        g_audio_opened = 0;
++    }
++    if (g_initialized)
++        fprintf(stderr, "[SDL3] audio shut down (%d periods written, %u underruns)\n",
++                g_frames_written, g_underruns);
++    g_initialized = 0;
++}
++
++int xa2_channels(void) { return g_channels; }
++void xa2_set_channels(int channels) { g_channels_want = channels == 6 ? 6 : 2; }
++
++static void channels_change(void)
++{
++    SDL_AudioSpec spec, dev;
++    int bytes = SDL_GetAudioStreamQueued(g_stream), n = 0;
++    uint64_t queued = bytes > 0 ? (uint64_t)bytes / SDLA_FRAME_BYTES : 0;
++    SDL_ClearAudioStream(g_stream);
++    g_samples_queued -= queued < g_samples_queued ? queued : g_samples_queued;
++    g_dry = 1;                                          /* emptied on purpose: no underrun */
++    memset(&spec, 0, sizeof spec);
++    memset(&dev, 0, sizeof dev);
++    spec.freq = SDLA_SAMPLE_RATE;
++    spec.format = SDL_AUDIO_S16;
++    spec.channels = g_channels_want;
++    if (!SDL_SetAudioStreamFormat(g_stream, &spec, NULL)) {
++        fprintf(stderr, "[SDL3] %d channels: %s\n", spec.channels, SDL_GetError());
++        g_channels_want = g_channels;
++        return;
++    }
++    g_channels = spec.channels;
++    SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(g_stream), &dev, &n);
++    fprintf(stderr, "[SDL3] %s sound (the device plays %d channels)\n", g_channels == 6 ? "5.1" : "stereo", dev.channels);
++}
++
++int xa2_is_active(void)
++{
++    return g_initialized;
++}
++
++int xa2_submit_samples(const int16_t *samples, int num_samples)
++{
++    if (!g_initialized || !g_stream || num_samples <= 0) return 0;
++    if (!SDL_PutAudioStreamData(g_stream, samples, num_samples * SDLA_FRAME_BYTES)) {
++        fprintf(stderr, "[SDL3] SDL_PutAudioStreamData failed: %s\n", SDL_GetError());
++        return 0;
++    }
++    g_frames_written++;
++    g_samples_queued += (uint64_t)num_samples;
++    if (g_channels_want != g_channels) channels_change();
++    return 1;
++}
++
++int xa2_get_buffer_size(void)
++{
++    return g_buf_samples;
++}
++
++int xa2_get_buffer_count(void)
++{
++    return g_num_bufs;
++}
++
++/* Samples queued and not yet pulled by the device; also the underrun detector (apu_sdl2.c's rules). */
++int xa2_queued_samples(void)
++{
++    int bytes;
++
++    if (!g_initialized || !g_stream) return 0;
++    bytes = SDL_GetAudioStreamQueued(g_stream);
++    if (bytes < 0) bytes = 0;
++    if (bytes == 0 && g_frames_written > 0) {
++        if (!g_dry) {
++            int64_t now = now_ms();
++            g_dry = 1;
++            g_underruns++;
++            if (now - g_underrun_logged_ms >= 1000) {
++                g_underrun_logged_ms = now;
++                fprintf(stderr, "[SDL3] underrun x%u\n", g_underruns);
++            }
++        }
++    } else {
++        g_dry = 0;
++    }
++    return bytes / SDLA_FRAME_BYTES;
++}
++
++void xa2_expect_drain(void)
++{
++    g_dry = 1;
++}
++
++unsigned xa2_underruns(void)
++{
++    return g_underruns;
++}
++
++uint64_t xa2_samples_played(void)
++{
++    uint64_t queued;
++    int bytes;
++
++    if (!g_initialized || !g_stream) return 0;
++    bytes = SDL_GetAudioStreamQueued(g_stream);
++    queued = bytes > 0 ? (uint64_t)bytes / SDLA_FRAME_BYTES : 0;
++    return g_samples_queued > queued ? g_samples_queued - queued : 0;
++}
++
++#endif /* !_WIN32 && XBOXRECOMP_SDL3 */
+diff --git a/src/d3d/CMakeLists.txt b/src/d3d/CMakeLists.txt
+index bb42c28..dc37bae 100644
+--- a/src/d3d/CMakeLists.txt
++++ b/src/d3d/CMakeLists.txt
+@@ -14,9 +14,12 @@ if(WIN32)
+     )
+     target_link_libraries(xbox_d3d8 PUBLIC platform d3d11 dxgi dxguid d3dcompiler)
+ 
+-    # Offline smoke test for the pure format layer (no D3D11 device needed).
+-    add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/d3d8_smoke
+-                     ${CMAKE_CURRENT_BINARY_DIR}/d3d8_smoke)
++    # Offline smoke test for the pure format layer (no D3D11 device needed). Only where tests/ is: the repository
++    # does not hold it, and a fresh clone stopped here.
++    if(EXISTS ${CMAKE_CURRENT_LIST_DIR}/../../tests/d3d8_smoke/CMakeLists.txt)
++        add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/d3d8_smoke
++                         ${CMAKE_CURRENT_BINARY_DIR}/d3d8_smoke)
++    endif()
+ else()
+     add_library(xbox_d3d8 STATIC
+         d3d8_gl.c
+diff --git a/src/video/CMakeLists.txt b/src/video/CMakeLists.txt
+index 3fafbe7..e0c4b31 100644
+--- a/src/video/CMakeLists.txt
++++ b/src/video/CMakeLists.txt
+@@ -24,6 +24,8 @@ else()
+     # (fb_present_sdl.c), which then also pumps the events the game
+     # controllers are read from.
+     find_package(SDL2 REQUIRED)
+-    target_sources(xbox_video PRIVATE fb_present_sdl.c)
++    if(NOT XBOXRECOMP_SDL3)     # SDL3 builds (the Linux game) bring their own window: no framebuffer window here
++        target_sources(xbox_video PRIVATE fb_present_sdl.c)
++    endif()
+     target_link_libraries(xbox_video PUBLIC SDL2::SDL2)
+ endif()
+diff --git a/src/video/fb_present_sdl.c b/src/video/fb_present_sdl.c
+index b9b8c3e..6b2b592 100644
+--- a/src/video/fb_present_sdl.c
++++ b/src/video/fb_present_sdl.c
+@@ -99,7 +99,14 @@ void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
+ void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
+ 
+ /* The window is opened by xbox_HostWindowMain, on the main thread. */
+-void xbox_FramebufferWindowStart(void) {}
++void xbox_FramebufferWindowStart(void)
++{
++    const char *capture = getenv("RECOMP_PRESENTER_CAPTURE");
++    if (capture && *capture) {
++        fprintf(stderr, "[PRESCAP] presenter capture is not implemented for SDL\n");
++        abort();
++    }
++}
+ 
+ /* The back slot is filled: make it the ready one. An unshown ready frame is
+  * overwritten (dropped), never waited for. */
+@@ -282,6 +289,11 @@ int xbox_HostWindowMain(int (*guest_main)(void))
+     /* Ctrl-C and SIGTERM keep their default meaning; SDL would turn them
+      * into an SDL_QUIT that a headless run never reads. Set before the
+      * headless return: audio and input start SDL subsystems there too. */
++    e = getenv("RECOMP_PRESENTER_CAPTURE");
++    if (e && *e) {
++        fprintf(stderr, "[PRESCAP] presenter capture is not implemented for SDL\n");
++        abort();
++    }
+     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+     if (!env_on("RECOMP_FB_WINDOW") || env_on("RECOMP_HEADLESS"))
+         return guest_main();
+-- 
+2.56.1.windows.1
+

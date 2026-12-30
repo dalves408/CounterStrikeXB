@@ -1,0 +1,277 @@
+/* window.c - the game's window on Linux and Android (SDL3), on the process's main thread: events, the menus' own loop, and
+ * what the renderer asks of a window (src/vk/vk_host.h). The game runs on a thread of its own, and its graphics thread
+ * draws and shows the pictures, so neither holds the other up. From the MvC2 port's window.c.
+ * F11 or Alt+Enter: full screen. Tests: CS_WINDOW=<w>x<h>, CS_FULLSCREEN=0|1, CS_KEYS (script_keys). */
+#include <windows.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include "video/video_player.h"
+#include "video/pvideo_scanout.h"
+#include "nv2a_mmio_hook.h"
+#include "keyboard_sdl.h"
+#include "port.h"
+#include "cs_settings.h"
+#include "vk/vk_host.h"
+
+extern ptrdiff_t xbox_GetMemoryOffset(void);
+extern HWND xbox_fb_window(void);
+extern void port_mouse_motion(float dx, float dy);
+extern int  port_mouse_wanted(void);
+
+static SDL_Window *s_win;
+static char s_title[128] = "Counter-Strike";
+static int (*s_guest)(void);
+static Uint32 s_ev_wake, s_ev_done;
+static atomic_int s_wake, s_loop, s_w, s_h, s_full, s_full_req = -1, s_req_w, s_req_h, s_flash, s_title_new, s_hz;
+static atomic_uint s_epoch;
+static pthread_mutex_t s_mx = PTHREAD_MUTEX_INITIALIZER;
+static char s_req_title[128];
+static xbox_FramebufferPresenterFn s_presenter;
+static xbox_FramebufferKeyFilterFn s_filter;
+
+int  port_window_is_full(void) { return s_full; }
+int  port_window_hz(void) { return s_hz; }
+void port_window_fullscreen(int on);
+void port_window_request(int w, int h, const char *title);
+
+/* ---- the toolkit's window (video/video_player.h) ---- */
+int (*xbox_fb_key_hook)(unsigned vk, long lparam, int down);
+static int key_hook(unsigned vk, long l, int down)
+{
+    return s_filter ? s_filter(xbox_fb_window(), down ? (l & 1L << 29 ? WM_SYSKEYDOWN : WM_KEYDOWN) : WM_KEYUP, vk, l) : 0;
+}
+void xbox_FramebufferWindowStart(void) {}
+void xbox_FramebufferWindowSet(uint32_t va, uint32_t pitch) { (void)va; (void)pitch; }
+void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
+void xbox_FramebufferWindowPresent(uint32_t va, uint32_t pitch) { if (s_presenter) s_presenter(va, pitch); }
+void xbox_FramebufferWindowFrameStats(uint32_t d) { (void)d; }
+void xbox_FramebufferSetPresenter(xbox_FramebufferPresenterFn fn) { s_presenter = fn; }
+void xbox_FramebufferSetKeyFilter(xbox_FramebufferKeyFilterFn fn) { s_filter = fn; xbox_fb_key_hook = fn ? key_hook : NULL; }
+void *xbox_FramebufferWindowHwnd(void) { return s_win ? xbox_fb_window() : NULL; }
+void xbox_FramebufferToggleFullscreen(void) { port_window_fullscreen(!s_full); }
+int  xbox_FramebufferIsFullscreen(void) { return s_full; }
+void xbox_FramebufferWindowSetTitle(const uint16_t *name, int n)
+{
+    char t[128];
+    int i;
+    for (i = 0; i < n && i < 127 && name[i]; i++) t[i] = name[i] < 127 ? (char)name[i] : ' ';
+    t[i] = 0;
+    if (i) port_window_request(0, 0, t);
+}
+
+/* The toolkit's older drawing path (nv2a_pgraph_d3d11.c), linked in beside the video overlay's registers; this
+ * game draws through nv2a_pb_exec.c. */
+void *xbox_GetD3DDevice(void) { return NULL; }
+
+/* The movies: the NV2A's video overlay drawn over a 640x480 picture (the toolkit's video/fb_present.c). A frame stays up
+ * until the next one or STOP; its bank is handed back to the game at once, so its pixels are kept here. */
+int xbox_FramebufferComposeOverlay(uint32_t *dst)
+{
+    static uint8_t *kept;
+    static size_t kept_n;
+    static unsigned kept_bank;
+    static uint32_t kept_regs[0x1000 / 4];
+    static uint64_t kept_stop;
+    uint32_t regs[0x1000 / 4];
+    uint64_t stop;
+    unsigned bank;
+    int shown = 0;
+    if (!dst || !nv2a_hook_pvideo_snapshot(regs, &stop)) return 0;
+    if (kept_stop != stop || (kept && regs[(NV_PVIDEO_SIZE_IN + kept_bank * 4) / 4] == UINT32_MAX)) { free(kept); kept = NULL; }
+    kept_stop = stop;
+    for (bank = 0; bank < 2; bank++) {
+        uint64_t phys = (uint64_t)regs[(NV_PVIDEO_BASE + bank * 4) / 4] + regs[(NV_PVIDEO_OFFSET + bank * 4) / 4];
+        uint64_t n = (uint64_t)(regs[(NV_PVIDEO_FORMAT + bank * 4) / 4] & NV_PVIDEO_FORMAT_PITCH) * (regs[(NV_PVIDEO_SIZE_IN + bank * 4) / 4] >> 16 & 0x7FF);
+        uint8_t *c;
+        if (!(regs[NV_PVIDEO_BUFFER / 4] & 1u << bank * 4u) || !n || phys + n > 0x04000000u || !(c = (uint8_t *)malloc((size_t)n))) continue;
+        memcpy(c, (const uint8_t *)xbox_GetMemoryOffset() + 0x80000000u + (uint32_t)phys, (size_t)n);
+        if (!pvideo_scanout(regs, c, (size_t)n, dst, 640, 480, bank)) { free(c); continue; }
+        if (!nv2a_hook_pvideo_consume(bank, stop)) { free(c); free(kept); kept = NULL; continue; }
+        free(kept);
+        kept = c; kept_n = (size_t)n; kept_bank = bank; memcpy(kept_regs, regs, sizeof regs);
+        shown = 1;
+    }
+    return shown || (kept && pvideo_scanout(kept_regs, kept, kept_n, dst, 640, 480, kept_bank));
+}
+
+/* ---- what the renderer asks (src/vk/vk_host.h), on its thread ---- */
+const char *const *vkr_desktop_instance_exts(uint32_t *n)
+{
+    Uint32 c = 0;
+    const char *const *e = s_win ? SDL_Vulkan_GetInstanceExtensions(&c) : NULL;
+    *n = e ? c : 0;
+    return e;
+}
+int vkr_window_surface(void *instance, void *out)
+{
+    VkSurfaceKHR s = 0;
+    if (!s_win) return 0;
+    if (!SDL_Vulkan_CreateSurface(s_win, (VkInstance)instance, NULL, &s)) { fprintf(stderr, "[WIN] no surface: %s\n", SDL_GetError()); return 0; }
+    memcpy(out, &s, sizeof s);
+    return 1;
+}
+void vkr_window_size(int *w, int *h) { *w = s_w; *h = s_h; }
+unsigned vkr_window_epoch(void) { return s_epoch; }
+int vkr_host_layers(VkrLayer *out, int max)
+{
+    PortLayer p[16];
+    int i, n;
+    port_ui_lock();                              /* until vkr_host_layers_done */
+    n = port_ui_layers(p, max < 16 ? max : 16);
+    for (i = 0; i < n; i++) {
+        out[i].x = p[i].x; out[i].y = p[i].y; out[i].w = (uint32_t)p[i].w; out[i].h = (uint32_t)p[i].h;
+        out[i].opaque = p[i].opaque; out[i].id = p[i].id; out[i].version = p[i].version; out[i].px = p[i].px;
+    }
+    return n;
+}
+void vkr_host_layers_done(void) { port_ui_unlock(); }
+
+/* ---- from any thread ---- */
+void port_window_wake(void)
+{
+    SDL_Event e;
+    if (!s_loop || atomic_exchange(&s_wake, 1)) return;
+    memset(&e, 0, sizeof e);
+    e.type = s_ev_wake;
+    if (!SDL_PushEvent(&e)) s_wake = 0;
+}
+void port_window_fullscreen(int on) { s_full_req = on != 0; port_window_wake(); }
+void port_window_request(int w, int h, const char *title)
+{
+    if (title) { pthread_mutex_lock(&s_mx); snprintf(s_req_title, sizeof s_req_title, "%s", title); s_title_new = 1; pthread_mutex_unlock(&s_mx); }
+    if (w > 0 && h > 0) { s_req_w = w; s_req_h = h; }
+    port_window_wake();
+}
+void port_window_flash(void) { s_flash = 1; port_window_wake(); }
+void port_window_text_input(int on, int x, int y, int w, int h) { (void)on; (void)x; (void)y; (void)w; (void)h; }
+
+/* ---- the window's thread ---- */
+static void *guest_thread(void *u)
+{
+    SDL_Event e;
+    (void)u;
+    s_guest();
+    memset(&e, 0, sizeof e);
+    e.type = s_ev_done;
+    SDL_PushEvent(&e);
+    return NULL;
+}
+
+/* CS_KEYS=<ms>:<key>,... (tests): keys pressed for 80 ms each, by SDL's names, at those times; "@XxY" is a click.
+ * CS_KEYS2: the same for a game that restarted itself for a match. */
+static int s_again;
+static void script_keys(void)
+{
+    static const char *p; static int on = -1; static Uint64 up; static SDL_Event last;
+    char name[40]; long ms; int n;
+    if (on < 0) { p = getenv(s_again ? "CS_KEYS2" : "CS_KEYS"); on = p != NULL; }
+    if (up && SDL_GetTicks() >= up) { up = 0; last.type = last.type == SDL_EVENT_KEY_DOWN ? SDL_EVENT_KEY_UP : SDL_EVENT_MOUSE_BUTTON_UP; SDL_PushEvent(&last); }
+    if (!on || up || !*p) return;
+    if (sscanf(p, "%ld:%39[^,]%n", &ms, name, &n) != 2) { on = 0; return; }
+    if (SDL_GetTicks() < (Uint64)ms) return;
+    p += n; if (*p == ',') p++;
+    memset(&last, 0, sizeof last);
+    if (name[0] == '@') {
+        float x = 0, y = 0;
+        sscanf(name + 1, "%f%*c%f", &x, &y);
+        last.type = SDL_EVENT_MOUSE_MOTION; last.motion.x = x; last.motion.y = y; SDL_PushEvent(&last);
+        memset(&last, 0, sizeof last); last.type = SDL_EVENT_MOUSE_BUTTON_DOWN; last.button.button = 1; last.button.x = x; last.button.y = y;
+    } else {
+        last.type = SDL_EVENT_KEY_DOWN; last.key.key = SDL_GetKeyFromName(name); last.key.scancode = SDL_GetScancodeFromKey(last.key.key, &last.key.mod);
+    }
+    SDL_PushEvent(&last); up = SDL_GetTicks() + 80;
+}
+
+static int vk_of(SDL_Keycode k)
+{
+    int v = xbox_InputSdlKeyToVk((int)k);
+    if (v) return v;
+    if (k >= SDLK_F1 && k <= SDLK_F12) return VK_F1 + (int)(k - SDLK_F1);
+    switch (k) { case SDLK_BACKSPACE: return VK_BACK; case SDLK_RETURN: case SDLK_KP_ENTER: return VK_RETURN; case SDLK_LALT: case SDLK_RALT: return VK_MENU; case SDLK_DELETE: return VK_DELETE; }
+    return 0;
+}
+static void on_event(const SDL_Event *e)         /* the menus first, then the game */
+{
+    int took = 0;
+    float d = SDL_GetWindowPixelDensity(s_win);
+    switch (e->type) {
+    case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: {
+        int down = e->type == SDL_EVENT_KEY_DOWN, vk = e->key.key == SDLK_AC_BACK ? VK_F1 : vk_of(e->key.key);
+        long l = 1L | (e->key.repeat || !down ? 1L << 30 : 0) | (e->key.mod & SDL_KMOD_ALT ? 1L << 29 : 0) | (down ? 0 : 1L << 31);
+        if (vk) took = port_ui_key((unsigned)vk, l, down, NULL);
+        break; }
+    case SDL_EVENT_MOUSE_MOTION:
+        if (SDL_GetWindowRelativeMouseMode(s_win)) port_mouse_motion(e->motion.xrel, e->motion.yrel);
+        else took = port_ui_mouse((int)(e->motion.x * d), (int)(e->motion.y * d), 0, 0, 0);
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
+        took = port_ui_mouse((int)(e->button.x * d), (int)(e->button.y * d), e->button.button, e->type == SDL_EVENT_MOUSE_BUTTON_DOWN, 0); break;
+    case SDL_EVENT_MOUSE_WHEEL: took = port_ui_mouse((int)(e->wheel.mouse_x * d), (int)(e->wheel.mouse_y * d), 0, 0, e->wheel.y > 0 ? 1 : -1); break;
+    }
+    if (!took || e->type == SDL_EVENT_KEY_UP || e->type == SDL_EVENT_MOUSE_BUTTON_UP) xbox_InputSdlEvent(e);
+}
+
+int port_window_main(int (*guest)(void))
+{
+    pthread_attr_t a;
+    pthread_t th;
+    SDL_Event e;
+    int w = 1280, h = 960, run = 1, tick = 0;
+    const char *v = getenv("CS_WINDOW"), *f = getenv("CS_FULLSCREEN");
+    const SDL_DisplayMode *m;
+
+    s_again = getenv("CS_LAUNCH_PAGE") != NULL;
+    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+    SDL_SetAppMetadata("Counter-Strike XB", NULL, "counterstrikexb");
+    if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "[WIN] %s\n", SDL_GetError()); port_fatal("The game could not open a window."); return 1; }
+    m = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+    if (v) sscanf(v, "%dx%d", &w, &h);
+    else if (m && m->h < 1080) { h = m->h * 3 / 4; w = h * 4 / 3; }
+    s_win = SDL_CreateWindow(s_title, w, h, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    if (!s_win) { fprintf(stderr, "[WIN] %s\n", SDL_GetError()); port_fatal("The game needs a graphics card with a Vulkan driver."); return 1; }
+    fprintf(stderr, "[WIN] %s, %s video, %dx%d\n", SDL_GetPlatform(), SDL_GetCurrentVideoDriver(), w, h);
+    SDL_DisableScreenSaver();
+    SDL_GetWindowSizeInPixels(s_win, &w, &h);
+    s_w = w; s_h = h;
+    port_ui_size(w, h, 1);
+    if (f && *f == '1') s_full_req = 1;
+    s_ev_wake = SDL_RegisterEvents(2); s_ev_done = s_ev_wake + 1;
+    xbox_InputSdlInit();
+    s_loop = 1;
+    s_guest = guest;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 64u << 20);
+    if (pthread_create(&th, &a, guest_thread, NULL)) { port_fatal("The game could not start."); return 1; }
+    pthread_detach(th);
+    while (run) {
+        if (SDL_WaitEventTimeout(&e, 10)) do {
+            if (e.type == s_ev_wake) { s_wake = 0; continue; }
+            if (e.type == s_ev_done || e.type == SDL_EVENT_QUIT) { run = 0; break; }
+            if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) { s_full_req = !s_full; continue; }
+            on_event(&e);
+        } while (SDL_PollEvent(&e));
+        if (!run) break;
+        if (s_full_req >= 0) { SDL_SetWindowFullscreen(s_win, s_full_req != 0); s_full_req = -1; }
+        if (s_req_w > 0) { float d = SDL_GetWindowPixelDensity(s_win); SDL_SetWindowSize(s_win, (int)(s_req_w / d), (int)(s_req_h / d)); s_req_w = 0; }
+        if (s_title_new) { pthread_mutex_lock(&s_mx); SDL_SetWindowTitle(s_win, s_req_title); s_title_new = 0; pthread_mutex_unlock(&s_mx); }
+        if (s_flash) { s_flash = 0; if (!(SDL_GetWindowFlags(s_win) & SDL_WINDOW_INPUT_FOCUS)) SDL_FlashWindow(s_win, SDL_FLASH_UNTIL_FOCUSED); }
+        s_full = (SDL_GetWindowFlags(s_win) & SDL_WINDOW_FULLSCREEN) != 0;
+        SDL_GetWindowSizeInPixels(s_win, &w, &h);
+        s_w = w; s_h = h;
+        if (tick++ % 100 == 0 && (m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(s_win))) != NULL) s_hz = (int)(m->refresh_rate + 0.5f);
+        {   /* mouse aim holds the pointer while the window is in front and no menu is open */
+            bool want = port_mouse_wanted() && (SDL_GetWindowFlags(s_win) & SDL_WINDOW_INPUT_FOCUS);
+            if (want != SDL_GetWindowRelativeMouseMode(s_win)) SDL_SetWindowRelativeMouseMode(s_win, want);
+        }
+        port_ui_size(w, h, !(SDL_GetWindowFlags(s_win) & SDL_WINDOW_MINIMIZED));
+        port_ui_tick();
+        script_keys();
+    }
+    fflush(stderr);
+    SDL_HideWindow(s_win);
+    _exit(0);                                    /* the game's threads cannot be stopped half way */
+}

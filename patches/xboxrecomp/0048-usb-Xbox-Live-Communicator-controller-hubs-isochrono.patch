@@ -1,0 +1,2802 @@
+From 983dbb5ee5ac36a1f554431765a8ef50f9b87b3b Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] usb: Xbox Live Communicator, controller hubs, isochronous
+ transfers
+
+From insignia-support (Halo 2 Recomp). RECOMP_USB_XBLC=hub puts the headset in player 1's controller; the microphone stays closed until xbox_mic_set turns it on. No pad button talks: a title decides that.
+---
+ src/usb/CMakeLists.txt |    5 +
+ src/usb/ohci.c         |  641 ++++++++++++++++--
+ src/usb/ohci.h         |    4 +
+ src/usb/usb_gamepad.h  |   10 +-
+ src/usb/usb_hub.c      |  280 ++++++++
+ src/usb/usb_hub.h      |   45 ++
+ src/usb/usb_setup.h    |   16 +
+ src/usb/usb_xblc.c     | 1447 ++++++++++++++++++++++++++++++++++++++++
+ src/usb/usb_xblc.h     |   64 ++
+ 9 files changed, 2463 insertions(+), 49 deletions(-)
+ create mode 100644 src/usb/usb_hub.c
+ create mode 100644 src/usb/usb_hub.h
+ create mode 100644 src/usb/usb_setup.h
+ create mode 100644 src/usb/usb_xblc.c
+ create mode 100644 src/usb/usb_xblc.h
+
+diff --git a/src/usb/CMakeLists.txt b/src/usb/CMakeLists.txt
+index 88cf726..fb40bf4 100644
+--- a/src/usb/CMakeLists.txt
++++ b/src/usb/CMakeLists.txt
+@@ -3,10 +3,15 @@
+ add_library(xbox_usb STATIC
+     ohci.c
+     usb_gamepad.c
++    usb_xblc.c
++    usb_hub.c
+ )
+ 
+ target_include_directories(xbox_usb PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+ target_link_libraries(xbox_usb PUBLIC platform xbox_input)
++if(WIN32)
++    target_link_libraries(xbox_usb PUBLIC winmm)   # usb_xblc.c: microphone
++endif()
+ 
+ if(MSVC)
+     target_compile_options(xbox_usb PRIVATE /W4 /O2)
+diff --git a/src/usb/ohci.c b/src/usb/ohci.c
+index 2130d41..5a97daa 100644
+--- a/src/usb/ohci.c
++++ b/src/usb/ohci.c
+@@ -13,6 +13,8 @@
+ #include "../kernel/xbox_memory_layout.h"
+ #include "../kernel/kernel.h"
+ #include "usb_gamepad.h"
++#include "usb_xblc.h"
++#include "usb_hub.h"
+ #include "../input/xinput_xbox.h"   /* xbox_InputSetState: rumble */
+ 
+ #include <stdio.h>
+@@ -59,9 +61,11 @@ extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
+ #else
+ #  define OHCI_TLS __thread
+ #endif
++#ifndef RECOMP_REGS_STRUCT
+ extern OHCI_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern OHCI_TLS uint32_t g_ebx, g_esi, g_edi;
+ extern OHCI_TLS uint32_t g_fs_base;
++#endif
+ extern uint32_t xbox_AllocThreadTib(void);
+ 
+ /* The vector XPP takes for USB0. HalGetInterruptVector(1) returns 1 here, and
+@@ -413,11 +417,22 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
+ #define TD_CC_STALL    4u
+ #define TD_CC_DATAUNDERRUN 9u
+ #define TD_ROUNDING    (1u << 18)   /* bufferRounding: a short packet is fine */
+-
+-
+-/* Per pad: each device on the bus has its own control pipe state. */
+-static uint32_t g_setup_pending_[USB_GAMEPAD_MAX];
+-static UsbSetup g_setup_[USB_GAMEPAD_MAX];
++/* Not a condition code: the device NAKed, so the TD is left on its endpoint
++ * untouched, to be tried again on a later pass. */
++#define TD_NAK         0xFFFFu
++
++
++/* The devices on the bus: pads 0..USB_GAMEPAD_MAX-1, then the Communicator
++ * (usb_xblc.c) when RECOMP_USB_XBLC plugs one in, then the controllers' hubs
++ * (usb_hub.c) in hub mode. */
++#define USB_DEV_XBLC  USB_GAMEPAD_MAX
++#define USB_DEV_HUB0  (USB_GAMEPAD_MAX + 1)
++#define USB_DEV_MAX   (USB_DEV_HUB0 + USB_HUB_MAX)
++#define USB_DEV_IS_HUB(d) ((d) >= USB_DEV_HUB0 && (d) < USB_DEV_MAX)
++
++/* Per device: each device on the bus has its own control pipe state. */
++static uint32_t g_setup_pending_[USB_DEV_MAX];
++static UsbSetup g_setup_[USB_DEV_MAX];
+ #define g_setup_pending g_setup_pending_[pad]
+ #define g_setup         g_setup_[pad]
+ 
+@@ -430,9 +445,9 @@ static UsbSetup g_setup_[USB_GAMEPAD_MAX];
+  * again, which is exactly the loop DDS9 sat in -- GET_DESCRIPTOR, SET_ADDRESS,
+  * GET_DESCRIPTOR, forever. The answer is computed once per setup packet and
+  * then consumed. */
+-static uint8_t g_ctrl_buf_[USB_GAMEPAD_MAX][64];
+-static int     g_ctrl_len_[USB_GAMEPAD_MAX] = {-1, -1, -1, -1};
+-static int     g_ctrl_sent_[USB_GAMEPAD_MAX];
++static uint8_t g_ctrl_buf_[USB_DEV_MAX][64];
++static int     g_ctrl_len_[USB_DEV_MAX] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
++static int     g_ctrl_sent_[USB_DEV_MAX];
+ #define g_ctrl_buf  g_ctrl_buf_[pad]
+ #define g_ctrl_len  g_ctrl_len_[pad]
+ #define g_ctrl_sent g_ctrl_sent_[pad]
+@@ -440,21 +455,82 @@ static int     g_ctrl_sent_[USB_GAMEPAD_MAX];
+ /* Pads plugged in so far, in port order. */
+ static int s_plugged_pads;
+ 
+-/* Which pad an endpoint descriptor talks to: by its function address, and
++/* RECOMP_USB_XBLC: a Communicator, plugged in after every pad is configured.
++ * Dev switch; -1 when off.
++ *
++ *   RECOMP_USB_XBLC=hub  hub mode: every pad is behind a hub of its own, as
++ *                        a console controller is (usb_hub.c), and the
++ *                        headset goes in player 1's first expansion slot.
++ *                        This is the one that gives the headset to player 1.
++ *   RECOMP_USB_XBLC=1..4 no hubs: the headset on that root port, which must
++ *                        be one no pad is using. XAPI then counts it as that
++ *                        controller port's headset. */
++static int s_xblc_port = -1;
++static int s_xblc_plugged;
++static int s_hub_mode;
++static int s_hubs_plugged;
++
++/* Which device answers at address 0: the one most recently plugged in. Every
++ * device is plugged after the one before it has been given an address, so
++ * there is never more than one. -1 when none is waiting. */
++static int s_addr0_dev = -1;
++
++static uint8_t usb_dev_address(int dev)
++{
++    if (dev == USB_DEV_XBLC)  return usb_xblc_address();
++    if (USB_DEV_IS_HUB(dev))  return usb_hub_address(dev - USB_DEV_HUB0);
++    return usb_gamepad_address(dev);
++}
++
++static int usb_dev_plugged(int dev)
++{
++    if (dev == USB_DEV_XBLC)  return s_xblc_plugged;
++    if (USB_DEV_IS_HUB(dev))  return dev - USB_DEV_HUB0 < s_hubs_plugged;
++    return dev < s_plugged_pads;
++}
++
++/* RECOMP_USB_PLUG=boot: present the first pad from power-on (see ohci_reset). */
++static int s_plug_boot;
++
++/* The root port the first pad appears on: port 3 (index 2), controller port 1,
++ * when there are four; RECOMP_USB_PORT (0..3) picks another. */
++static unsigned plug_port(void)
++{
++    const char *pspec = getenv("RECOMP_USB_PORT");
++    unsigned port = pspec ? (unsigned)atoi(pspec) : (s_ndp >= 4 ? 2u : 0u);
++    if (port >= s_ndp) port = s_ndp - 1u;
++    return port;
++}
++
++/* Which device an endpoint descriptor talks to: by its function address, and
+  * address 0 -- the default address a device answers before SET_ADDRESS --
+- * is the plugged pad that has not been given one yet. Pads are plugged one
+- * at a time, each after the previous is configured, so there is never more
+- * than one at address 0. */
++ * is the device plugged in most recently (s_addr0_dev). Devices are plugged
++ * one at a time, each after the previous has its address, so there is never
++ * more than one at address 0. */
+ static int ohci_pad_for(uint32_t ed0)
+ {
+     uint32_t fa = ed0 & 0x7Fu;
+     int d;
+-    for (d = 0; d < s_plugged_pads; d++)
+-        if (fa ? usb_gamepad_address(d) == fa : usb_gamepad_address(d) == 0)
++    if (!fa)
++        return (s_addr0_dev >= 0 && usb_dev_plugged(s_addr0_dev)
++                && usb_dev_address(s_addr0_dev) == 0) ? s_addr0_dev : -1;
++    for (d = 0; d < USB_DEV_MAX; d++)
++        if (usb_dev_plugged(d) && usb_dev_address(d) == fa)
+             return d;
+     return -1;
+ }
+ 
++/* A control request, to whichever device it is for. */
++static int usb_dev_control(int dev, const UsbSetup *setup, uint8_t *out,
++                           int max)
++{
++    if (dev == USB_DEV_XBLC)
++        return usb_xblc_control(setup, out, max);
++    if (USB_DEV_IS_HUB(dev))
++        return usb_hub_control(dev - USB_DEV_HUB0, setup, out, max);
++    return usb_gamepad_control(dev, setup, out, max);
++}
++
+ /* Every address below came out of guest memory, so none of them are trusted.
+  *
+  * This is not theoretical. The driver writes HcControlHeadED twice during
+@@ -545,6 +621,88 @@ static uint8_t *guest_ptr(uint32_t va, uint32_t bytes)
+          ? (uint8_t *)xbox_GetMemoryOffset() + va : NULL;
+ }
+ 
++/* A device write into guest memory. On hardware a bus master ignores the
++ * CPU's page protection; here the copy goes through the CPU mapping, so a
++ * page the title made read-only (XPhysicalProtect) would fault the OHCI
++ * thread and take the process down. Drop such a write and say so once. */
++#if defined(_WIN32)
++/* The page's protection from the working set (QueryWorkingSetEx), which looks
++ * up that one page. VirtualQuery also works out how far the region runs, and
++ * on the guest's large mapped views that is a walk over thousands of page
++ * entries: about 3 ms a call on an i5-8250U, twice per pad report, most of a
++ * core for the OHCI thread (profiled on a test laptop, 2026-11-22). A page that is
++ * not resident is asked of VirtualQuery as before. */
++typedef struct {
++    PVOID VirtualAddress;
++    ULONG_PTR Flags;          /* bit 0 Valid, bits 1-3 ShareCount, bits 4-14 Win32Protection, 15 Shared */
++} OhciWsExInfo;
++typedef BOOL (WINAPI *OhciQueryWsEx)(HANDLE, PVOID, DWORD);
++static int page_protect_fast(const void *p, DWORD *protect)
++{
++    static OhciQueryWsEx query;
++    static int tried;
++    OhciWsExInfo w;
++    if (!tried) {
++        HMODULE k = GetModuleHandleA("kernel32.dll");
++        query = k ? (OhciQueryWsEx)(void *)GetProcAddress(k, "K32QueryWorkingSetEx") : NULL;
++        tried = 1;
++    }
++    if (!query)
++        return 0;
++    w.VirtualAddress = (PVOID)p;
++    w.Flags = 0;
++    if (!query(GetCurrentProcess(), &w, sizeof w) || !(w.Flags & 1))
++        return 0;
++    *protect = (DWORD)((w.Flags >> 4) & 0x7FF);
++    return 1;
++}
++
++static int host_writable(const void *p, DWORD *protect)
++{
++    MEMORY_BASIC_INFORMATION mbi;
++    *protect = 0;
++    const DWORD ok = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE
++                   | PAGE_EXECUTE_WRITECOPY;
++    if (page_protect_fast(p, protect)) {
++        if (*protect & (PAGE_GUARD | PAGE_NOACCESS))
++            return 0;
++        return (*protect & ok) != 0;
++    }
++    if (!VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT)
++        return 0;
++    *protect = mbi.Protect;
++    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
++        return 0;
++    return (mbi.Protect & ok) != 0;
++}
++#endif
++
++static void dma_write(OhciController *hc, uint32_t va, const void *src,
++                      uint32_t bytes)
++{
++    uint8_t *dst = guest_ptr(va, bytes);
++    if (!dst || !bytes)
++        return;
++#if defined(_WIN32)
++    DWORD protect = 0;
++    if (!host_writable(dst, &protect)
++            || !host_writable(dst + bytes - 1, &protect)) {
++        static volatile LONG warned;
++        if (InterlockedIncrement(&warned) <= 4) {
++            fprintf(stderr, "  [OHCI%d] dropped a %u-byte write to guest "
++                    "%08X (resolved %08X): page not writable (protect 0x%lX)\n",
++                    hc->index, bytes, va, bus_resolve(va),
++                    (unsigned long)protect);
++            fflush(stderr);
++        }
++        return;
++    }
++#else
++    (void)hc;
++#endif
++    memcpy(dst, src, bytes);
++}
++
+ /* Transfer counts for RECOMP_USB_STATS: input reports served, control
+  * transfer stages, and OUT packets (rumble) by endpoint. */
+ static unsigned long s_n_report, s_n_ctrl, s_n_out_ep0, s_n_out_other;
+@@ -605,8 +763,8 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
+             if (!g_setup_pending)
+                 return TD_CC_NOERROR;
+             if (g_ctrl_len < 0) {
+-                g_ctrl_len = usb_gamepad_control(pad, &g_setup, g_ctrl_buf,
+-                                                 (int)sizeof g_ctrl_buf);
++                g_ctrl_len = usb_dev_control(pad, &g_setup, g_ctrl_buf,
++                                             (int)sizeof g_ctrl_buf);
+                 if (g_ctrl_len < 0) {
+                     /* Worth saying out loud. A stall here halts the
+                      * endpoint until the driver clears it, and a driver
+@@ -629,9 +787,8 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
+             n = g_ctrl_len - g_ctrl_sent;
+             if (n > len) n = len;
+             if (n < 0) n = 0;
+-            if (n > 0 && guest_ptr(cbp, (uint32_t)n))
+-                memcpy(guest_ptr(cbp, (uint32_t)n),
+-                       g_ctrl_buf + g_ctrl_sent, (size_t)n);
++            if (n > 0)
++                dma_write(hc, cbp, g_ctrl_buf + g_ctrl_sent, (uint32_t)n);
+             g_ctrl_sent += n;
+             moved = n;
+             if (s_trace && n > 0) {
+@@ -639,14 +796,32 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
+                         hc->index, n, g_ctrl_sent, g_ctrl_len);
+                 fflush(stderr);
+             }
++        } else if (pad == USB_DEV_XBLC) {
++            /* The headset moves data on isochronous endpoints only, which
++             * never come through here (ohci_do_itd). */
++            moved = 0;
++        } else if (USB_DEV_IS_HUB(pad)) {
++            /* The hub's status-change endpoint. Nothing changed is a NAK:
++             * the descriptor stays queued and is asked again next pass, as
++             * a real hub's interrupt endpoint is polled until it has
++             * something to say. */
++            uint8_t map[4];
++            int n = usb_hub_status_change(pad - USB_DEV_HUB0, map,
++                                          (int)sizeof map);
++            if (n <= 0)
++                return TD_NAK;
++            if (n > len) n = len;
++            if (n > 0)
++                dma_write(hc, cbp, map, (uint32_t)n);
++            moved = n;
+         } else {
+             /* The pad's report, on its interrupt endpoint. */
+             uint8_t rep[32];
+             s_n_report++;
+             int n = usb_gamepad_report(pad, rep, (int)sizeof rep);
+             if (n > len) n = len;
+-            if (n > 0 && guest_ptr(cbp, (uint32_t)n))
+-                memcpy(guest_ptr(cbp, (uint32_t)n), rep, (size_t)n);
++            if (n > 0)
++                dma_write(hc, cbp, rep, (uint32_t)n);
+             moved = n;
+         }
+     } else {
+@@ -661,7 +836,7 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
+          * (16-bit each) -- on the interrupt OUT endpoint, or as the data of
+          * a SET_REPORT (21 09) on the control pipe. Forwarded to the host
+          * pad; RECOMP_RUMBLE=0 ignores it. */
+-        if (len >= 6 && guest_ptr(cbp, 6u)
++        if (len >= 6 && pad < USB_GAMEPAD_MAX && guest_ptr(cbp, 6u)
+             && (endpoint != 0 || (g_setup_pending && g_setup.bmRequestType == 0x21
+                                   && g_setup.bRequest == 0x09))) {
+             static int rumble = -1;
+@@ -707,6 +882,172 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
+     return TD_CC_NOERROR;
+ }
+ 
++/* ---- isochronous transfers -------------------------------------------- */
++/*
++ * An endpoint descriptor with Format (F, bit 15) set carries isochronous
++ * transfer descriptors, OHCI 1.0a section 4.3.2. Eight dwords:
++ *
++ *   +0   SF (starting frame) | DI<<21 | FC<<24 (frames - 1) | CC<<28
++ *   +4   BP0, the buffer's first page (bits 31:12)
++ *   +8   NextTD
++ *   +C   BE, the buffer's last byte
++ *   +10  Offset/PSW 0..7, sixteen bits each, two to a dword, low half first
++ *
++ * One packet per frame. Before a packet moves its halfword is an offset --
++ * bits 11:0 into a page, bit 12 choosing BP0's page or BE's -- with
++ * NotAccessed (0xE or 0xF) in the condition code bits 15:12; afterwards it is
++ * the packet status word, the condition code and, for IN, the byte count. A
++ * packet ends where the next one starts, and the last one at BE.
++ *
++ * The Communicator (usb_xblc.c) is the only device here that has these: its
++ * microphone on IN endpoint 5 and its earpiece on OUT endpoint 4.
++ *
++ * ponytail: packets are served in queue order, a frame's worth per elapsed
++ * millisecond (s_iso_frames), and the starting frame is not compared with the
++ * frame counter. What a voice device needs is the rate, and this controller's
++ * frame counter is coarse: the register and the HCCA copy are not even the
++ * same clock (ohci_read derives HcFmNumber from the read count). Honouring SF
++ * against that would drop packets as late or hold them as early for reasons
++ * that have nothing to do with the driver.
++ */
++#define ED_FORMAT_ISO  (1u << 15)
++#define ITD_CC_NOT_ACCESSED 0xEu
++
++/* Packets each isochronous endpoint may move this pass: the milliseconds
++ * since the last pass, set by the controller thread. Each endpoint gets the
++ * whole count -- every endpoint moves one packet a frame. A single shared
++ * count let the earpiece (OUT), first on the list, spend it all, and the
++ * microphone moved a dozen packets a second instead of a thousand. */
++static int s_iso_frames;
++
++/* Isochronous endpoints already serviced this pass. The periodic walk visits
++ * an endpoint from every HCCA slot that leads to it, and each visit must not
++ * spend the budget again. */
++static uint32_t s_iso_seen[8];
++static int      s_iso_nseen;
++
++static unsigned long s_n_iso_in, s_n_iso_out, s_n_iso_td;
++
++/* A packet's position in the buffer as one linear range: BP0's page first,
++ * BE's page after it. */
++static uint32_t itd_lin(uint32_t off)
++{
++    return ((off & 0x1000u) ? 0x1000u : 0u) + (off & 0xFFFu);
++}
++
++static uint32_t itd_addr(uint32_t lin, uint32_t bp0, uint32_t be)
++{
++    return (lin < 0x1000u) ? bp0 + lin : (be & ~0xFFFu) + (lin - 0x1000u);
++}
++
++static uint32_t itd_get16(uint32_t td, unsigned i)
++{
++    uint32_t d = rd32(td + 16u + (i / 2u) * 4u);
++    return (i & 1u) ? (d >> 16) : (d & 0xFFFFu);
++}
++
++static void itd_put16(uint32_t td, unsigned i, uint32_t v)
++{
++    uint32_t at = td + 16u + (i / 2u) * 4u;
++    uint32_t d = rd32(at);
++    if (i & 1u)
++        d = (d & 0x0000FFFFu) | ((v & 0xFFFFu) << 16);
++    else
++        d = (d & 0xFFFF0000u) | (v & 0xFFFFu);
++    wr32(at, d);
++}
++
++/* Move the packets of one isochronous TD that the budget allows. Returns 1
++ * when every packet has moved and the TD is ready to retire. */
++static int ohci_do_itd(OhciController *hc, uint32_t ed0, uint32_t td,
++                       int *budget)
++{
++    uint32_t info = rd32(td);
++    uint32_t bp0  = rd32(td + 4) & ~0xFFFu;
++    uint32_t be   = rd32(td + 12);
++    unsigned fc   = (info >> 24) & 7u;
++    unsigned dir  = (ed0 >> 11) & 3u;       /* 1 OUT, 2 IN */
++    unsigned ep   = (ed0 >> 7) & 0xFu;
++    int      dev  = ohci_pad_for(ed0);
++    uint32_t be_lin = (((be & ~0xFFFu) == bp0) ? 0u : 0x1000u) + (be & 0xFFFu);
++    unsigned i;
++
++    if (s_trace && dev == USB_DEV_XBLC) {
++        static unsigned shown;
++        if (shown++ < 40) {
++            fprintf(stderr, "  [ITD] ep%u %s td=%08X sf=%u fc=%u bp0=%08X be=%08X offs",
++                    ep, dir == 2u ? "IN" : "OUT", td, info & 0xFFFFu, fc + 1,
++                    bp0, be);
++            for (i = 0; i <= fc; i++)
++                fprintf(stderr, " %04X", itd_get16(td, i));
++            fprintf(stderr, "\n");
++        }
++    }
++
++    for (i = 0; i <= fc; i++) {
++        uint32_t off = itd_get16(td, i);
++        uint32_t start, end, psw;
++        int size;
++
++        if ((off >> 12) < ITD_CC_NOT_ACCESSED)
++            continue;                       /* moved on an earlier pass */
++        if (*budget <= 0)
++            return 0;
++        (*budget)--;
++
++        start = itd_lin(off);
++        end   = (i == fc) ? be_lin + 1u : itd_lin(itd_get16(td, i + 1u));
++        size  = (end > start) ? (int)(end - start) : 0;
++        if (size > 1023) size = 1023;
++        psw = (uint32_t)TD_CC_NOERROR << 12;
++
++        if (dev == USB_DEV_XBLC && dir == 2u && ep == 5u) {
++            uint8_t buf[64];
++            int n = usb_xblc_mic_frame(buf, size < (int)sizeof buf
++                                            ? size : (int)sizeof buf);
++            uint32_t first = (start < 0x1000u && start + (uint32_t)n > 0x1000u)
++                           ? 0x1000u - start : (uint32_t)n;
++            if (first)
++                dma_write(hc, itd_addr(start, bp0, be), buf, first);
++            if ((uint32_t)n > first)
++                dma_write(hc, itd_addr(0x1000u, bp0, be), buf + first,
++                          (uint32_t)n - first);
++            s_n_iso_in++;
++            /* A short IN packet is DATA UNDERRUN in its status word, as on
++             * the hardware; the device sends 32 bytes a frame at 16 kHz into
++             * 48-byte packets. */
++            psw = ((n < size ? (uint32_t)TD_CC_DATAUNDERRUN : TD_CC_NOERROR)
++                   << 12) | ((uint32_t)n & 0x7FFu);
++        } else if (dev == USB_DEV_XBLC && dir == 1u && ep == 4u) {
++            uint8_t buf[64];
++            int n = size < (int)sizeof buf ? size : (int)sizeof buf, k;
++            for (k = 0; k < n; k++) {
++                const uint8_t *p = guest_ptr(itd_addr(start + (uint32_t)k,
++                                                      bp0, be), 1u);
++                buf[k] = p ? *p : 0;
++            }
++            usb_xblc_speaker_frame(buf, n);
++            s_n_iso_out++;
++            /* An OUT packet's status word has a size of zero. */
++        }
++        itd_put16(td, i, psw);
++    }
++
++    (void)hc;
++    return 1;
++}
++
++static int iso_seen_this_pass(uint32_t ed)
++{
++    int i;
++    for (i = 0; i < s_iso_nseen; i++)
++        if (s_iso_seen[i] == ed)
++            return 1;
++    if (s_iso_nseen < (int)(sizeof s_iso_seen / sizeof s_iso_seen[0]))
++        s_iso_seen[s_iso_nseen++] = ed;
++    return 0;
++}
++
+ /* Walk the control list once. Returns 1 if anything completed. */
+ /* Walk one list of endpoint descriptors, moving whatever is queued on each.
+  *
+@@ -736,12 +1077,47 @@ static int ohci_walk_eds(OhciController *hc, uint32_t ed, uint32_t *done_head)
+         if (ed0 & ED_SKIP) { ed = rd32(ed + 12) & ED_PTR_MASK; continue; }
+         if (head & ED_HEAD_HALT) { ed = rd32(ed + 12) & ED_PTR_MASK; continue; }
+ 
++        if (ed0 & ED_FORMAT_ISO) {
++            /* IsochronousEnable, bit 3 of HcControl, and once a pass. */
++            if (!(hc->reg[HcControl / 4] & 0x08u) || iso_seen_this_pass(ed)) {
++                ed = rd32(ed + 12) & ED_PTR_MASK;
++                continue;
++            }
++            int budget = s_iso_frames;
++            while ((head & ED_PTR_MASK) != tail
++                && guest_ok(head & ED_PTR_MASK, 32) && ++tguard < 64) {
++                uint32_t td = head & ED_PTR_MASK;
++                uint32_t next = rd32(td + 8) & ED_PTR_MASK;
++
++                if (!ohci_do_itd(hc, ed0, td, &budget))
++                    break;                  /* budget spent: next pass */
++                wr32(td, (rd32(td) & 0x0FFFFFFFu)
++                         | ((uint32_t)TD_CC_NOERROR << 28));
++                wr32(td + 8, *done_head);
++                *done_head = td;
++                completed++;
++                s_n_iso_td++;
++                head = next | (head & ED_HEAD_TOGGLE);
++            }
++            wr32(ed + 8, head);
++            ed = rd32(ed + 12) & ED_PTR_MASK;
++            continue;
++        }
++
+         while ((head & ED_PTR_MASK) != tail
+             && guest_ok(head & ED_PTR_MASK, 16) && ++tguard < 64) {
+             uint32_t td = head & ED_PTR_MASK;
+             uint32_t next = rd32(td + 8) & ED_PTR_MASK;
+             uint32_t cc = ohci_do_td(hc, ed0, td);
+ 
++            if (cc == TD_NAK)
++                break;                      /* left queued, nothing retired */
++            if (s_trace) {
++                static unsigned nr;
++                if (nr++ < 60)
++                    fprintf(stderr, "  [OHCI%d] retire TD %08X ctl=%08X next=%08X cc=%u ed %08X head=%08X tail=%08X "
++                                    "done-before=%08X\n", hc->index, td, rd32(td), next, cc, ed, head, tail, *done_head);
++            }
+             /* Report the outcome where the driver reads it, then put the
+              * descriptor on the done queue, newest first. */
+             wr32(td, (rd32(td) & 0x0FFFFFFFu) | (cc << 28));
+@@ -871,6 +1247,18 @@ static int ohci_run_periodic_list(OhciController *hc, uint32_t *done_head)
+                 }
+             }
+             fprintf(stderr, "\n");
++            if (s_xblc_plugged) {
++                unsigned long mic, under, spk;
++                unsigned rate;
++                usb_xblc_stats(&mic, &under, &spk, &rate);
++                fprintf(stderr, "  [OHCI%d] Communicator: addr %u %s, %u Hz; "
++                        "iso TDs %lu, in %lu out %lu; mic frames %lu "
++                        "(%lu short), earpiece frames %lu\n",
++                        hc->index, usb_xblc_address(),
++                        usb_xblc_configured() ? "configured" : "unconfigured",
++                        rate, s_n_iso_td, s_n_iso_in, s_n_iso_out, mic, under,
++                        spk);
++            }
+             /* A raised IRQL that never drops holds every interrupt off until
+              * the forced-delivery timeout, which looks like a slow pad. Name
+              * who is holding it. */
+@@ -1035,6 +1423,14 @@ static void ohci_reset(OhciController *hc, uint32_t base, int index)
+             hc->reg[(HcRhPortStatus1 + p * 4) / 4] =
+                 (p < s_ndp) ? PORT_PPS : 0u;
+     }
++    /* RECOMP_USB_PLUG=boot: the pad is there from power-on instead, as on a
++     * console. The older XAPI in Halo 2's disc downloader takes its list of
++     * controllers from the bring-up scan and, finding port 1 empty there,
++     * shows "Please reconnect the controller to port 1" and never leaves it
++     * for a pad that arrives afterwards; xemu, with the pad present at boot,
++     * goes straight on to Xbox Live sign-in. */
++    if (s_plug_boot && hc->index == s_device_hc)
++        hc->reg[(HcRhPortStatus1 + plug_port() * 4) / 4] |= PORT_CCS | PORT_CSC;
+ }
+ 
+ /* The controller, running on its own thread.
+@@ -1095,16 +1491,11 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+ 
+         /* Operational is HCFS == 10b in bits 7:6. Interrupting a controller
+          * the driver has not started yet is not a test of anything. */
+-        /* No deadline: giving up after 1500 ticks ("30 s and it never
+-         * started") left Counter-Strike with no pad at all whenever its boot
+-         * ran slow -- XAPI starts the controller after the intro movies, at
+-         * 22-29 s of ticks on a normal boot, and a slower one crossed 1500
+-         * and never got a device (CounterStrikeXB2 runs f2_tc, i3_menu). A
+-         * title that never starts USB costs one sleeping thread. */
+         if ((control & 0xC0u) != 0x80u) {
++            /* Keep waiting: a slow device (Powkiddy X55, RK3566 loading from an SD card) starts the driver
++             * after more than 30 s, and a thread that gave up then left the title with no pad at all. */
+             if (++waited == 1500) {
+-                fprintf(stderr, "  [OHCI0] controller not started after 1500"
+-                                " ticks; still waiting%c", 10);
++                fprintf(stderr, "  [OHCI0] driver not started after 30 s; still waiting\n");
+                 fflush(stderr);
+             }
+             continue;
+@@ -1117,30 +1508,94 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+          * change during its own bring-up scan, and a reset clears interrupt
+          * status, so a device that was always there is one that never
+          * arrives. */
++        if (!plugged && s_plug_boot) {
++            /* Present since power-on (ohci_reset): already arrived. In hub
++             * mode what is on the port is the controller's hub. */
++            plugged = 1;
++            if (s_hub_mode) {
++                s_hubs_plugged = 1;
++                s_addr0_dev = USB_DEV_HUB0;
++            } else {
++                s_plugged_pads = 1;
++                s_addr0_dev = 0;
++            }
++            first_port = plug_port();
++            fprintf(stderr, "  [OHCI0] operational after %u ms; device present "
++                            "since power-on on port %u\n", waited * 20, first_port + 1);
++            fflush(stderr);
++        }
+         if (!plugged && (enable & INTR_RHSC)) {
+             /* Which port the device appears on decides which controller slot
+              * XAPI assigns it, and a title that reads "player 1" without
+-             * asking which port pressed Start looks at slot 0. The default is
+-             * root port 3 (index 2), controller port 1, when there are four;
+-             * RECOMP_USB_PORT (0..3) picks another. */
+-            const char *pspec = getenv("RECOMP_USB_PORT");
+-            unsigned port = pspec ? (unsigned)atoi(pspec) : (s_ndp >= 4 ? 2u : 0u);
+-            if (port >= s_ndp) port = s_ndp - 1u;
++             * asking which port pressed Start looks at slot 0. */
++            unsigned port = plug_port();
+             hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
+             hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+             plugged = 1;
+-            s_plugged_pads = 1;
++            if (s_hub_mode) {
++                s_hubs_plugged = 1;
++                s_addr0_dev = USB_DEV_HUB0;
++            } else {
++                s_plugged_pads = 1;
++                s_addr0_dev = 0;
++            }
+             first_port = port;
+-            fprintf(stderr, "  [OHCI0] operational after %u ms; device "
+-                            "arriving on port %u\n", waited * 20, port + 1);
++            fprintf(stderr, "  [OHCI0] operational after %u ms; %s "
++                            "arriving on port %u\n", waited * 20,
++                    s_hub_mode ? "controller hub 1" : "device", port + 1);
+             fflush(stderr);
+         }
+ 
++        /* Hub mode: each controller is a hub with its pad on hub port 1, and
++         * the Communicator goes in player 1's first expansion slot (hub port
++         * 2). One device at a time, each once the one before it is
++         * configured: hub, its pad, the next hub, its pad, ... headset.
++         * A device behind the hub arrives as a connection change on the hub's
++         * port, which the driver reads from the hub's status endpoint, and
++         * only once the driver has powered that port. */
++        if (plugged && s_hub_mode && ++settle > 50) {
++            int k = s_hubs_plugged - 1;
++            if (s_plugged_pads < s_hubs_plugged) {
++                if (usb_hub_configured(k) && usb_hub_port_powered(k, 1)) {
++                    usb_hub_plug(k, 1);
++                    s_addr0_dev = s_plugged_pads;
++                    s_plugged_pads++;
++                    fprintf(stderr, "  [OHCI0] pad %d arriving on hub %d "
++                            "port 1\n", s_plugged_pads, k + 1);
++                    fflush(stderr);
++                    settle = 0;
++                }
++            } else if (s_hubs_plugged < s_npads
++                       && usb_gamepad_configured(s_plugged_pads - 1)) {
++                unsigned port = (first_port + (unsigned)s_hubs_plugged) % s_ndp;
++                hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
++                hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
++                s_addr0_dev = USB_DEV_HUB0 + s_hubs_plugged;
++                s_hubs_plugged++;
++                fprintf(stderr, "  [OHCI0] controller hub %d arriving on "
++                        "port %u\n", s_hubs_plugged, port + 1);
++                fflush(stderr);
++                settle = 0;
++            } else if (s_xblc_port >= 0 && !s_xblc_plugged
++                       && s_plugged_pads >= s_npads
++                       && usb_gamepad_configured(s_plugged_pads - 1)
++                       && usb_hub_port_powered(0, 2)) {
++                usb_hub_plug(0, 2);
++                s_xblc_plugged = 1;
++                s_addr0_dev = USB_DEV_XBLC;
++                usb_xblc_start();
++                fprintf(stderr, "  [OHCI0] Communicator arriving in player 1's "
++                        "first expansion slot (hub 1 port 2)\n");
++                fflush(stderr);
++                settle = 0;
++            }
++        }
++
+         /* More pads, one at a time: each arrives after the previous one is
+          * configured, on the next port, so the driver enumerates them in
+          * turn and there is only ever one device at the default address.
+          * RECOMP_USB_PADS sets how many (1-4). */
+-        if (plugged && s_plugged_pads < s_npads
++        if (plugged && !s_hub_mode && s_plugged_pads < s_npads
+             && usb_gamepad_configured(s_plugged_pads - 1)) {
+             if (++settle > 50) {                 /* ~1 s after the last */
+                 unsigned port = (first_port + (unsigned)s_plugged_pads) % s_ndp;
+@@ -1149,11 +1604,42 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+                 fprintf(stderr, "  [OHCI0] pad %d arriving on port %u%c",
+                         s_plugged_pads + 1, port + 1, 10);
+                 fflush(stderr);
++                s_addr0_dev = s_plugged_pads;
+                 s_plugged_pads++;
+                 settle = 0;
+             }
+         }
+ 
++        /* The Communicator, once every pad is in and configured, on the
++         * root port RECOMP_USB_XBLC names -- if no pad is on it. */
++        if (plugged && !s_hub_mode && s_xblc_port >= 0 && !s_xblc_plugged
++            && s_plugged_pads >= s_npads
++            && usb_gamepad_configured(s_plugged_pads - 1)) {
++            if (++settle > 50) {
++                unsigned port = (unsigned)s_xblc_port;
++                int k, taken = 0;
++                for (k = 0; k < s_plugged_pads; k++)
++                    if ((first_port + (unsigned)k) % s_ndp == port)
++                        taken = 1;
++                if (taken) {
++                    fprintf(stderr, "  [OHCI0] Communicator not plugged: a pad "
++                            "is on root port %u (set RECOMP_USB_PADS lower)\n",
++                            port + 1);
++                    s_xblc_port = -1;
++                } else {
++                    hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
++                    hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
++                    s_xblc_plugged = 1;
++                    s_addr0_dev = USB_DEV_XBLC;
++                    usb_xblc_start();
++                    fprintf(stderr, "  [OHCI0] Communicator arriving on root "
++                            "port %u\n", port + 1);
++                }
++                fflush(stderr);
++                settle = 0;
++            }
++        }
++
+         /* The frame clock.
+          *
+          * INTR_SF was defined and never raised, and HcFmNumber only moved when
+@@ -1200,6 +1686,31 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+         if (hc->reg[HcInterruptStatus / 4] & INTR_WDH)
+             goto deliver;
+ 
++        /* Isochronous packets owed since the last walk: one per elapsed
++         * millisecond, which is one per USB frame. Measured, because Sleep
++         * is coarser than the tick it is asked for. Capped, so a long stall
++         * does not dump a burst of stale packets on the driver. */
++        {
++            static LARGE_INTEGER freq, last;
++            static double carry;
++            LARGE_INTEGER now;
++            double ms;
++
++            if (!freq.QuadPart)
++                QueryPerformanceFrequency(&freq);
++            QueryPerformanceCounter(&now);
++            ms = last.QuadPart
++               ? (double)(now.QuadPart - last.QuadPart) * 1000.0
++                     / (double)freq.QuadPart
++               : (double)OHCI_TICK_MS;
++            last = now;
++            carry += ms;
++            if (carry > 32.0) carry = 32.0;
++            s_iso_frames = (int)carry;
++            carry -= (double)s_iso_frames;
++            s_iso_nseen = 0;
++        }
++
+         /* PeriodicListEnable, bit 2 of HcControl. */
+         if (control & 0x04u) {
+             if (!hc->ple_seen) {
+@@ -1355,6 +1866,10 @@ void xbox_OhciInit(void)
+ 
+     s_enabled = 1;
+     s_trace   = getenv("RECOMP_USB_TRACE") != NULL;
++    {
++        const char *pl = getenv("RECOMP_USB_PLUG");
++        s_plug_boot = pl && (strcmp(pl, "boot") == 0 || strcmp(pl, "BOOT") == 0);
++    }
+     {
+         const char *hcspec = getenv("RECOMP_USB_HC");
+         const char *ndpspec = getenv("RECOMP_USB_NDP");
+@@ -1371,6 +1886,31 @@ void xbox_OhciInit(void)
+         if ((unsigned)s_npads > s_ndp)
+             s_ndp = (unsigned)s_npads;      /* a port for every pad */
+     }
++    {
++        /* RECOMP_USB_XBLC=hub: hubs, and a Communicator in player 1's slot.
++         * RECOMP_USB_XBLC=<1-4>: no hubs, a Communicator on that root port.
++         * RECOMP_USB_HUB=1: hubs alone, no Communicator. */
++        const char *xb = getenv("RECOMP_USB_XBLC");
++        const char *hb = getenv("RECOMP_USB_HUB");
++        int n = xb ? atoi(xb) : 0;
++        if (hb && *hb == '1')
++            s_hub_mode = 1;
++        if (xb && strcmp(xb, "hub") == 0) {
++            s_hub_mode = 1;
++            s_xblc_port = 0;
++            fprintf(stderr, "  OHCI: controllers as hubs, Communicator in "
++                            "player 1's first expansion slot (RECOMP_USB_XBLC=hub)\n");
++        } else if (s_hub_mode) {
++            fprintf(stderr, "  OHCI: controllers as hubs (RECOMP_USB_HUB)\n");
++        }
++        if (n >= 1 && n <= 4 && !s_hub_mode) {
++            s_xblc_port = n - 1;
++            if ((unsigned)n > s_ndp)
++                s_ndp = (unsigned)n;
++            fprintf(stderr, "  OHCI: Communicator on root port %d once the "
++                            "pads are in (RECOMP_USB_XBLC)\n", n);
++        }
++    }
+ #if !defined(OHCI_TRAP_WIN32) && !defined(OHCI_TRAP_POSIX)
+     /* No decoder for this host's instructions, so a trapped access could not
+      * be answered. Leave the aperture as plain memory -- the title then sees
+@@ -1469,6 +2009,27 @@ static void ohci_write_split(void *dev, uint32_t off, uint64_t val, int size)
+ }
+ #endif
+ 
++/* One register access by a plain call (xbox_MmioRead / xbox_MmioWrite). */
++int xbox_OhciRead(uint32_t xbox_va, int size, uint32_t *value)
++{
++    OhciController *hc = hc_for(xbox_va);
++
++    if (!hc)
++        return 0;
++    *value = (uint32_t)ohci_read(hc, xbox_va - hc->base, size);
++    return 1;
++}
++
++int xbox_OhciWrite(uint32_t xbox_va, uint32_t value, int size)
++{
++    OhciController *hc = hc_for(xbox_va);
++
++    if (!hc)
++        return 0;
++    ohci_write(hc, xbox_va - hc->base, value, size);
++    return 1;
++}
++
+ int xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va)
+ {
+ #if defined(OHCI_TRAP_POSIX)
+diff --git a/src/usb/ohci.h b/src/usb/ohci.h
+index 8aa0b35..3ae02c3 100644
+--- a/src/usb/ohci.h
++++ b/src/usb/ohci.h
+@@ -49,6 +49,10 @@ int  xbox_OhciOwnsAddress(uint32_t xbox_va);
+  * route to it) before it treats the fault as a crash. */
+ int  xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va);
+ 
++/* The same registers by a call, no fault; 0 when the address is not one. */
++int  xbox_OhciRead(uint32_t xbox_va, int size, uint32_t *value);
++int  xbox_OhciWrite(uint32_t xbox_va, uint32_t value, int size);
++
+ /* Report counts at exit, so a run says whether the driver ever looked. */
+ void xbox_OhciReport(void);
+ 
+diff --git a/src/usb/usb_gamepad.h b/src/usb/usb_gamepad.h
+index 18291d7..530be05 100644
+--- a/src/usb/usb_gamepad.h
++++ b/src/usb/usb_gamepad.h
+@@ -14,15 +14,7 @@
+ #define XBOX_USB_GAMEPAD_H
+ 
+ #include <stdint.h>
+-
+-/* USB setup packet, as it arrives in a SETUP transfer's buffer. */
+-typedef struct {
+-    uint8_t  bmRequestType;
+-    uint8_t  bRequest;
+-    uint16_t wValue;
+-    uint16_t wIndex;
+-    uint16_t wLength;
+-} UsbSetup;
++#include "usb_setup.h"              /* UsbSetup */
+ 
+ /* Answer a control request.
+  *
+diff --git a/src/usb/usb_hub.c b/src/usb/usb_hub.c
+new file mode 100644
+index 0000000..6a2100e
+--- /dev/null
++++ b/src/usb/usb_hub.c
+@@ -0,0 +1,280 @@
++/*
++ * usb_hub.c -- the hub inside an Xbox controller. See usb_hub.h.
++ *
++ * Runs on the OHCI controller thread only (ohci.c), so nothing is locked.
++ */
++#include "usb_hub.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* ---- descriptors ------------------------------------------------------- */
++
++static const uint8_t s_device_desc[18] = {
++    18, 0x01,
++    0x10, 0x01,     /* bcdUSB 1.10                                */
++    0x09,           /* bDeviceClass: hub                          */
++    0x00, 0x00,
++    0x08,           /* bMaxPacketSize0: 8                         */
++    0x5E, 0x04,     /* idVendor  0x045E Microsoft                 */
++    0x88, 0x02,     /* idProduct 0x0288, the controller's hub     */
++    0x00, 0x01,     /* bcdDevice                                  */
++    0x00, 0x00, 0x00,
++    0x01            /* bNumConfigurations                         */
++};
++
++static const uint8_t s_config_desc[25] = {
++    /* configuration: one interface, bus powered, 100 mA */
++    9, 0x02, 25, 0x00, 0x01, 0x01, 0x00, 0x80, 50,
++    /* interface: hub class, no subclass or protocol */
++    9, 0x04, 0x00, 0x00, 0x01, 0x09, 0x00, 0x00, 0x00,
++    /* endpoint 0x81 IN, interrupt, 1 byte, 255 ms -- status change */
++    7, 0x05, 0x81, 0x03, 0x01, 0x00, 0xFF
++};
++
++/* Hub descriptor (USB 1.1 11.15.2.1): three ports, ganged power switching,
++ * 100 ms to power good, the gamepad's port marked non-removable. */
++static const uint8_t s_hub_desc[9] = {
++    9, 0x29,
++    USB_HUB_PORTS,
++    0x00, 0x00,     /* wHubCharacteristics: ganged power, ganged over-current */
++    50,             /* bPwrOn2PwrGood, 2 ms units                 */
++    0,              /* bHubContrCurrent                           */
++    0x02,           /* DeviceRemovable: port 1 is built in        */
++    0xFF            /* PortPwrCtrlMask, USB 1.1 compatibility     */
++};
++
++/* wPortStatus and wPortChange bits (USB 1.1 11.16.2.6). */
++#define PS_CONNECTION   0x0001u
++#define PS_ENABLE       0x0002u
++#define PS_SUSPEND      0x0004u
++#define PS_RESET        0x0010u
++#define PS_POWER        0x0100u
++#define PC_CONNECTION   0x0001u
++#define PC_ENABLE       0x0002u
++#define PC_SUSPEND      0x0004u
++#define PC_OVERCURRENT  0x0008u
++#define PC_RESET        0x0010u
++
++/* Feature selectors. */
++#define F_PORT_ENABLE        1
++#define F_PORT_SUSPEND       2
++#define F_PORT_RESET         4
++#define F_PORT_POWER         8
++#define F_C_PORT_CONNECTION  16
++#define F_C_PORT_ENABLE      17
++#define F_C_PORT_SUSPEND     18
++#define F_C_PORT_OVERCURRENT 19
++#define F_C_PORT_RESET       20
++
++typedef struct {
++    uint8_t  address;
++    uint8_t  configuration;
++    uint16_t status[USB_HUB_PORTS + 1];     /* 1-based */
++    uint16_t change[USB_HUB_PORTS + 1];
++} UsbHub;
++
++static UsbHub s_hub[USB_HUB_MAX];
++
++static int trace_on(void)
++{
++    static int t = -1;
++    if (t < 0)
++        t = getenv("RECOMP_USB_TRACE") != NULL;
++    return t;
++}
++
++uint8_t usb_hub_address(int hub)    { return s_hub[hub & 3].address; }
++int usb_hub_configured(int hub)     { return s_hub[hub & 3].configuration != 0; }
++
++int usb_hub_port_powered(int hub, int port)
++{
++    return port >= 1 && port <= USB_HUB_PORTS
++        && (s_hub[hub & 3].status[port] & PS_POWER) != 0;
++}
++
++int usb_hub_port_enabled(int hub, int port)
++{
++    return port >= 1 && port <= USB_HUB_PORTS
++        && (s_hub[hub & 3].status[port] & PS_ENABLE) != 0;
++}
++
++void usb_hub_plug(int hub, int port)
++{
++    UsbHub *h = &s_hub[hub & 3];
++    if (port < 1 || port > USB_HUB_PORTS)
++        return;
++    h->status[port] |= PS_CONNECTION;
++    h->change[port] |= PC_CONNECTION;
++}
++
++int usb_hub_status_change(int hub, uint8_t *out, int max)
++{
++    UsbHub *h = &s_hub[hub & 3];
++    uint8_t map = 0;
++    int p;
++
++    for (p = 1; p <= USB_HUB_PORTS; p++)
++        if (h->change[p])
++            map |= (uint8_t)(1u << p);
++    if (!map || max < 1)
++        return 0;
++    out[0] = map;
++    return 1;
++}
++
++static int copy_out(uint8_t *out, int max, const uint8_t *src, int len,
++                    uint16_t wLength)
++{
++    if (len > (int)wLength) len = (int)wLength;
++    if (len > max)          len = max;
++    if (len > 0)            memcpy(out, src, (size_t)len);
++    return len;
++}
++
++static int port_feature(UsbHub *h, int set, unsigned port, unsigned feature)
++{
++    uint16_t *st, *ch;
++
++    if (port < 1 || port > USB_HUB_PORTS)
++        return -1;
++    st = &h->status[port];
++    ch = &h->change[port];
++
++    if (set) {
++        switch (feature) {
++        case F_PORT_RESET:
++            /* Completes at once: a present device comes back enabled, and
++             * the reset-change bit says the reset finished. */
++            if (*st & PS_CONNECTION) {
++                *st |= PS_ENABLE;
++                *ch |= PC_RESET;
++            }
++            *st &= ~(PS_RESET | PS_SUSPEND);
++            return 0;
++        case F_PORT_POWER:
++            *st |= PS_POWER;
++            return 0;
++        case F_PORT_SUSPEND:
++            *st |= PS_SUSPEND;
++            return 0;
++        case F_PORT_ENABLE:
++            if (*st & PS_CONNECTION)
++                *st |= PS_ENABLE;
++            return 0;
++        default:
++            return -1;
++        }
++    }
++
++    switch (feature) {
++    case F_PORT_ENABLE:        *st &= ~PS_ENABLE;      return 0;
++    case F_PORT_SUSPEND:       *st &= ~PS_SUSPEND;     return 0;
++    case F_PORT_POWER:         *st &= ~(PS_POWER | PS_ENABLE); return 0;
++    case F_C_PORT_CONNECTION:  *ch &= ~PC_CONNECTION;  return 0;
++    case F_C_PORT_ENABLE:      *ch &= ~PC_ENABLE;      return 0;
++    case F_C_PORT_SUSPEND:     *ch &= ~PC_SUSPEND;     return 0;
++    case F_C_PORT_OVERCURRENT: *ch &= ~PC_OVERCURRENT; return 0;
++    case F_C_PORT_RESET:       *ch &= ~PC_RESET;       return 0;
++    default:                   return -1;
++    }
++}
++
++int usb_hub_control(int hub, const UsbSetup *setup, uint8_t *out, int max)
++{
++    UsbHub *h = &s_hub[hub & 3];
++    int is_in = (setup->bmRequestType & 0x80) != 0;
++    int type  = (setup->bmRequestType >> 5) & 3;     /* 0 standard, 1 class */
++    int recip = setup->bmRequestType & 0x1F;         /* 0 device, 3 other  */
++    int r = -1;
++
++    if (type == 0) {
++        switch (setup->bRequest) {
++        case 0x06:                                   /* GET_DESCRIPTOR */
++            switch (setup->wValue >> 8) {
++            case 0x01:
++                r = copy_out(out, max, s_device_desc, (int)sizeof s_device_desc,
++                             setup->wLength);
++                break;
++            case 0x02:
++                r = copy_out(out, max, s_config_desc, (int)sizeof s_config_desc,
++                             setup->wLength);
++                break;
++            case 0x29:          /* some hosts ask for it as a standard one */
++                r = copy_out(out, max, s_hub_desc, (int)sizeof s_hub_desc,
++                             setup->wLength);
++                break;
++            default:
++                r = -1;
++            }
++            break;
++        case 0x05:                                   /* SET_ADDRESS */
++            h->address = (uint8_t)(setup->wValue & 0x7F);
++            r = 0;
++            break;
++        case 0x09:                                   /* SET_CONFIGURATION */
++            h->configuration = (uint8_t)(setup->wValue & 0xFF);
++            fprintf(stderr, "  [HUB%d] configured (%u) at address %u\n", hub,
++                    h->configuration, h->address);
++            fflush(stderr);
++            r = 0;
++            break;
++        case 0x08:                                   /* GET_CONFIGURATION */
++            if (is_in && max >= 1) { out[0] = h->configuration; r = 1; }
++            break;
++        case 0x0A:                                   /* GET_INTERFACE */
++            if (is_in && max >= 1) { out[0] = 0; r = 1; }
++            break;
++        case 0x00:                                   /* GET_STATUS */
++            if (is_in && max >= 2) {
++                static const uint8_t zero[2] = { 0, 0 };   /* bus powered */
++                r = copy_out(out, max, zero, 2, setup->wLength);
++            }
++            break;
++        case 0x01: case 0x03: case 0x0B:   /* CLEAR/SET_FEATURE, SET_INTERFACE */
++            r = 0;
++            break;
++        }
++    } else if (type == 1) {
++        switch (setup->bRequest) {
++        case 0x06:                                   /* GET_DESCRIPTOR (hub) */
++            if (is_in && (setup->wValue >> 8) == 0x29)
++                r = copy_out(out, max, s_hub_desc, (int)sizeof s_hub_desc,
++                             setup->wLength);
++            break;
++        case 0x00:                                   /* GET_STATUS */
++            if (is_in && max >= 4) {
++                uint8_t st[4] = { 0, 0, 0, 0 };
++                if (recip == 3) {
++                    unsigned p = setup->wIndex & 0xFFu;
++                    if (p < 1 || p > USB_HUB_PORTS)
++                        break;
++                    st[0] = (uint8_t)h->status[p];
++                    st[1] = (uint8_t)(h->status[p] >> 8);
++                    st[2] = (uint8_t)h->change[p];
++                    st[3] = (uint8_t)(h->change[p] >> 8);
++                }
++                r = copy_out(out, max, st, 4, setup->wLength);
++            }
++            break;
++        case 0x01:                                   /* CLEAR_FEATURE */
++        case 0x03:                                   /* SET_FEATURE */
++            if (recip == 3)
++                r = port_feature(h, setup->bRequest == 0x03,
++                                 setup->wIndex & 0xFFu, setup->wValue);
++            else
++                r = 0;              /* hub-level: C_HUB_* -- nothing to clear */
++            break;
++        }
++    }
++
++    if (trace_on() || r < 0) {
++        fprintf(stderr, "  [HUB%d] %s %02X %02X value %04X index %04X len %u%s\n",
++                hub, r < 0 ? "STALL" : "SETUP", setup->bmRequestType,
++                setup->bRequest, setup->wValue, setup->wIndex, setup->wLength,
++                r < 0 ? " (unhandled)" : "");
++        fflush(stderr);
++    }
++    return r;
++}
+diff --git a/src/usb/usb_hub.h b/src/usb/usb_hub.h
+new file mode 100644
+index 0000000..e412b3d
+--- /dev/null
++++ b/src/usb/usb_hub.h
+@@ -0,0 +1,45 @@
++/*
++ * usb_hub.h -- the hub inside an Xbox controller.
++ *
++ * A console controller is a USB hub with the gamepad and two expansion slots
++ * behind it: hub port 1 is the gamepad, port 2 the first (top) slot and port
++ * 3 the second. A memory unit or a Communicator goes in a slot, and XAPI
++ * decides which player a slot belongs to from the root port the hub is on.
++ * xemu attaches its Communicator the same way, at <root>.<controller>.2.
++ *
++ * The model is a USB 1.1 hub with three ports: the standard and hub class
++ * requests and a status-change interrupt endpoint. Port state follows the
++ * USB 1.1 specification, chapter 11. Data never goes through it: every device
++ * on the bus is answered by function address (ohci.c), as a real hub's
++ * repeater is invisible to the host too.
++ */
++#ifndef XBOX_USB_HUB_H
++#define XBOX_USB_HUB_H
++
++#include <stdint.h>
++#include "usb_setup.h"              /* UsbSetup */
++
++#define USB_HUB_MAX    4            /* one per controller port */
++#define USB_HUB_PORTS  3            /* gamepad, top slot, bottom slot */
++
++/* Answer a control request to hub `hub`. Bytes written, or -1 to stall. */
++int usb_hub_control(int hub, const UsbSetup *setup, uint8_t *out, int max);
++
++/* The status-change endpoint: a bitmap (bit n = port n changed) when there
++ * is a change to report, or 0 when there is none, which the controller
++ * answers with NAK and keeps the transfer for later. */
++int usb_hub_status_change(int hub, uint8_t *out, int max);
++
++uint8_t usb_hub_address(int hub);
++int usb_hub_configured(int hub);
++
++/* Whether the host has powered port `port` (1-based), and whether it has
++ * reset and enabled it -- a device behind a port only answers once it is. */
++int usb_hub_port_powered(int hub, int port);
++int usb_hub_port_enabled(int hub, int port);
++
++/* Plug a device into port `port` (1-based): connection, and the change bit
++ * the status endpoint will report. */
++void usb_hub_plug(int hub, int port);
++
++#endif /* XBOX_USB_HUB_H */
+diff --git a/src/usb/usb_setup.h b/src/usb/usb_setup.h
+new file mode 100644
+index 0000000..2616588
+--- /dev/null
++++ b/src/usb/usb_setup.h
+@@ -0,0 +1,16 @@
++/* usb_setup.h -- the setup packet a control transfer starts with. In the
++ * xboxrecomp toolkit this is part of usb_gamepad.h. */
++#ifndef XBOX_USB_SETUP_H
++#define XBOX_USB_SETUP_H
++
++#include <stdint.h>
++
++typedef struct {
++    uint8_t  bmRequestType;
++    uint8_t  bRequest;
++    uint16_t wValue;
++    uint16_t wIndex;
++    uint16_t wLength;
++} UsbSetup;
++
++#endif /* XBOX_USB_SETUP_H */
+diff --git a/src/usb/usb_xblc.c b/src/usb/usb_xblc.c
+new file mode 100644
+index 0000000..7cb28d0
+--- /dev/null
++++ b/src/usb/usb_xblc.c
+@@ -0,0 +1,1447 @@
++/*
++ * usb_xblc.c -- an Xbox Live Communicator. See usb_xblc.h.
++ *
++ * The device runs on the OHCI controller thread (ohci.c), its only caller. The
++ * host microphone has a thread of its own (mic_thread), because opening one can
++ * take a good part of a second and the controllers must not wait for it. The two
++ * meet in the ring of captured samples, under s_ring_lock.
++ */
++#include "usb_xblc.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#if defined(_WIN32)
++#  include <windows.h>
++#  include <mmsystem.h>
++#  pragma comment(lib, "winmm.lib")
++#else
++#  include "win32_compat.h"          /* the host's: see README.md */
++#  if defined(XBOXRECOMP_SDL3) && !defined(__ANDROID__)
++#    include <SDL3/SDL.h>
++#    define MIC_SDL 1                   /* the Linux game's microphone */
++#  elif defined(XBLC_SDL2)
++#    include <SDL.h>                    /* asks for the permission */
++#    include <aaudio/AAudio.h>
++#    define MIC_AAUDIO 1                /* the Android app's */
++#  endif
++#endif
++
++/* ---- descriptors ------------------------------------------------------- */
++
++static const uint8_t s_device_desc[18] = {
++    18,             /* bLength                                    */
++    0x01,           /* bDescriptorType: DEVICE                    */
++    0x10, 0x01,     /* bcdUSB 1.10                                */
++    0x00,           /* bDeviceClass: per interface                */
++    0x00,           /* bDeviceSubClass                            */
++    0x00,           /* bDeviceProtocol                            */
++    0x08,           /* bMaxPacketSize0: 8                         */
++    0x5E, 0x04,     /* idVendor  0x045E Microsoft                 */
++    0x83, 0x02,     /* idProduct 0x0283 Xbox Live Communicator    */
++    0x10, 0x01,     /* bcdDevice                                  */
++    0x00,           /* iManufacturer: none                        */
++    0x00,           /* iProduct: none                             */
++    0x00,           /* iSerialNumber: none                        */
++    0x01            /* bNumConfigurations                         */
++};
++
++/* Configuration, both interfaces and their endpoints. The endpoint
++ * descriptors are the 9-byte audio form (bRefresh, bSynchAddress), as the
++ * real device reports them. */
++static const uint8_t s_config_desc[45] = {
++    /* configuration: 2 interfaces, bus powered, 100 mA */
++    9, 0x02, 45, 0x00, 0x02, 0x01, 0x00, 0x80, 50,
++    /* interface 0: the earpiece, class 0x78 */
++    9, 0x04, 0x00, 0x00, 0x01, 0x78, 0x00, 0x00, 0x00,
++    /* endpoint 0x04 OUT, isochronous asynchronous, 48 bytes, every frame */
++    9, 0x05, 0x04, 0x05, 0x30, 0x00, 0x01, 0x00, 0x00,
++    /* interface 1: the microphone, class 0x78 */
++    9, 0x04, 0x01, 0x00, 0x01, 0x78, 0x00, 0x00, 0x00,
++    /* endpoint 0x85 IN, isochronous asynchronous, 48 bytes, every frame */
++    9, 0x05, 0x85, 0x05, 0x30, 0x00, 0x01, 0x00, 0x00
++};
++
++static const unsigned s_rates[5] = { 8000, 11025, 16000, 22050, 24000 };
++
++static uint8_t  s_address;
++static uint8_t  s_configuration;
++static unsigned s_rate = 16000;         /* the device's default */
++static int      s_trace = -1;
++
++static unsigned long s_mic_frames, s_mic_underruns, s_speaker_frames;
++static int s_tone;                      /* RECOMP_XBLC_MIC=tone */
++
++uint8_t usb_xblc_address(void)   { return s_address; }
++int usb_xblc_configured(void)    { return s_configuration != 0; }
++
++static int trace_on(void)
++{
++    if (s_trace < 0)
++        s_trace = getenv("RECOMP_USB_TRACE") != NULL;
++    return s_trace;
++}
++
++/* ---- the host microphone ----------------------------------------------- */
++
++/* Captured samples waiting for the console, oldest first. Kept to at most
++ * 100 ms, so a console that reads slower than the microphone records (the
++ * controller thread runs late now and then) costs a skip, not latency that
++ * grows for the rest of the session. */
++#define RING_SAMPLES 8192u
++static int16_t  s_ring[RING_SAMPLES];
++static unsigned s_ring_head, s_ring_count;
++static int      s_ring_flowing;         /* 0: filling up before the next talk */
++static CRITICAL_SECTION s_ring_lock;    /* made in usb_xblc_start */
++
++static void ring_push(const int16_t *src, unsigned n)
++{
++    unsigned cap = s_rate / 10u;        /* 100 ms */
++    unsigned i;
++
++    EnterCriticalSection(&s_ring_lock);
++
++    for (i = 0; i < n; i++) {
++        s_ring[(s_ring_head + s_ring_count) % RING_SAMPLES] = src[i];
++        if (s_ring_count < RING_SAMPLES)
++            s_ring_count++;
++        else
++            s_ring_head = (s_ring_head + 1u) % RING_SAMPLES;
++    }
++    if (s_ring_count > cap) {
++        /* Keep the newest half of the cap: dropping only the excess would
++         * leave the queue sitting at the cap and skipping every frame. */
++        unsigned drop = s_ring_count - cap / 2u;
++        s_ring_head = (s_ring_head + drop) % RING_SAMPLES;
++        s_ring_count -= drop;
++    }
++    LeaveCriticalSection(&s_ring_lock);
++}
++
++static unsigned ring_pop(int16_t *dst, unsigned n)
++{
++    unsigned i;
++    EnterCriticalSection(&s_ring_lock);
++    /* Samples arrive 20 ms at a time and leave 1 ms at a time. Once it has run
++     * dry, 30 ms are let in first, or every block that comes a little late
++     * would leave a click-sized hole in the voice. */
++    if (!s_ring_flowing && s_ring_count >= s_rate * 3u / 100u)
++        s_ring_flowing = 1;
++    if (!s_ring_flowing)
++        n = 0;
++    else if (n > s_ring_count) {
++        n = s_ring_count;
++        s_ring_flowing = 0;
++    }
++    for (i = 0; i < n; i++)
++        dst[i] = s_ring[(s_ring_head + i) % RING_SAMPLES];
++    s_ring_head = (s_ring_head + n) % RING_SAMPLES;
++    s_ring_count -= n;
++    LeaveCriticalSection(&s_ring_lock);
++    return n;
++}
++
++/* ---- the high-pass filter ---------------------------------------------- */
++
++/* Laptop mics carry fan and mains hum (74 Hz on one test laptop, 85% of its
++ * background below 300 Hz). The 3.2 kbit/s SC3 codec turns that into a
++ * buzz under the voice, and it hides speech from the gate. Xbox voice is
++ * a 300-3400 Hz channel anyway, so a 4th-order Butterworth high-pass at
++ * RECOMP_XBLC_HIGHPASS Hz (default 150; 0 = off) costs the voice nothing:
++ * on that laptop it took the background from -34 to -41 dBFS and left
++ * speech within 1 dB. */
++typedef struct { double b0, b1, b2, a1, a2, x1, x2, y1, y2; } Biquad;
++static Biquad   s_hp[2];
++static unsigned s_hp_rate;
++static double   s_hp_hz = -1.0;
++
++static void hp_design(Biquad *q, double f0, double qf, unsigned rate)
++{
++    double w0 = 2.0 * 3.14159265358979 * f0 / (double)rate;
++    double al = sin(w0) / (2.0 * qf), c = cos(w0), a0 = 1.0 + al;
++    q->b0 = (1.0 + c) / 2.0 / a0;
++    q->b1 = -(1.0 + c) / a0;
++    q->b2 = (1.0 + c) / 2.0 / a0;
++    q->a1 = -2.0 * c / a0;
++    q->a2 = (1.0 - al) / a0;
++    q->x1 = q->x2 = q->y1 = q->y2 = 0.0;
++}
++
++static void highpass_block(int16_t *pcm, unsigned n, unsigned rate)
++{
++    unsigned i;
++    int k;
++
++    if (s_hp_hz < 0.0) {
++        const char *e = getenv("RECOMP_XBLC_HIGHPASS");
++        s_hp_hz = e && *e ? atof(e) : 150.0;
++        if (s_hp_hz > 0.0)
++            fprintf(stderr, "  [XBLC] high-pass %.0f Hz on the microphone "
++                            "(RECOMP_XBLC_HIGHPASS)\n", s_hp_hz);
++        else
++            fprintf(stderr, "  [XBLC] high-pass off (RECOMP_XBLC_HIGHPASS=0)\n");
++        fflush(stderr);
++    }
++    if (s_hp_hz <= 0.0 || s_hp_hz >= rate / 2.0)
++        return;
++    if (s_hp_rate != rate) {
++        /* The two Q values of a 4th-order Butterworth. */
++        hp_design(&s_hp[0], s_hp_hz, 0.5412, rate);
++        hp_design(&s_hp[1], s_hp_hz, 1.3066, rate);
++        s_hp_rate = rate;
++    }
++    for (i = 0; i < n; i++) {
++        double v = (double)pcm[i];
++        for (k = 0; k < 2; k++) {
++            Biquad *q = &s_hp[k];
++            double y = q->b0 * v + q->b1 * q->x1 + q->b2 * q->x2
++                     - q->a1 * q->y1 - q->a2 * q->y2;
++            q->x2 = q->x1; q->x1 = v;
++            q->y2 = q->y1; q->y1 = y;
++            v = y;
++        }
++        if (v > 32767.0) v = 32767.0;
++        if (v < -32768.0) v = -32768.0;
++        pcm[i] = (int16_t)v;
++    }
++}
++
++/* ---- the noise gate ---------------------------------------------------- */
++
++/* A real Communicator is a close-talk boom mic. A laptop's built-in mic
++ * hears its own fan and hiss at a level XHV's voice detector takes for
++ * speech, so the console transmits a steady noise to everyone. The gate
++ * passes a block only when it is clearly louder than the background, and
++ * otherwise sends silence.
++ *
++ * The background is the quietest 20 ms block of the last 3 s (minimum
++ * statistics): speech has gaps, so the minimum stays at the noise level
++ * while someone talks, and it follows a fan that speeds up within 3 s.
++ * The gate opens when a block is RECOMP_XBLC_GATE dB above that (default
++ * 10; 0 turns the gate off), holds 400 ms after the last loud block so
++ * word endings and short pauses go through, and fades over one block
++ * instead of clicking. */
++#define GATE_WINDOW   150               /* blocks of history: 3 s at 20 ms */
++#define GATE_HOLD_MS  400u
++#define GATE_AHEAD    2                 /* blocks of look-ahead: 40 ms */
++#define GATE_BLOCK    480               /* the longest block: 20 ms at 24 kHz */
++#ifdef __ANDROID__
++#define GATE_MIN_RMS  82.0              /* -52 dBFS. A phone or tablet speaks at -45
++                                         * or louder; what its echo removal leaves
++                                         * of the game is at -55 to -63, and the
++                                         * automatic gain made speech of it. */
++#else
++#define GATE_MIN_RMS  12.0              /* about -69 dBFS: never open below.
++                                         * An Xbox controller headset at full
++                                         * Windows level speaks at -60 dBFS. */
++#endif
++
++static double   s_gate_ratio = -1.0;    /* amplitude ratio; 0 = off */
++static double   s_gate_stay;            /* the same while it is open */
++static double   s_gate_hist[GATE_WINDOW];
++static unsigned s_gate_n, s_gate_pos;
++static unsigned s_gate_hold_ms;
++static double   s_gate_gain;            /* gain at the end of the last block */
++static unsigned long s_gate_blocks, s_gate_open_blocks;
++static double   s_gate_floor;
++#define GATE_STAY_DB  5.0               /* once open, this much less is enough */
++
++/* What the player chose (xbox_mic_set). The microphone starts off, and is not
++ * even opened until it is wanted. */
++#define TALK_TAIL_MS 300u               /* push to talk: sent on after the key is let go, for the word's end */
++static volatile int s_mode;             /* 0 off, 1 always on, 2 push to talk */
++static volatile int s_volume = 100;     /* percent */
++static volatile int s_auto_level = 1;
++static volatile int s_noise = 2;        /* 0 off, 1 low, 2 medium, 3 high */
++static volatile int s_echo = 1;
++static volatile unsigned s_set_gen;     /* counts the changes, for the microphone's thread */
++static volatile int s_ask_again;        /* Android: turned on again, so a refused permission is asked for again */
++static volatile int s_talked;
++static volatile DWORD s_talk_at;
++
++void xbox_mic_set(int mode, int volume, int auto_level, int noise, int echo)
++{
++    static int saved = -1, test = -1;
++    if (saved < 0) {                    /* RECOMP_XBLC_MODE, tests: the mode at the start, until it is changed */
++        const char *e = getenv("RECOMP_XBLC_MODE");
++        saved = mode;
++        if (e && *e) test = atoi(e);
++    }
++    if (mode != saved) test = -1;
++    if (test >= 0) mode = test;
++    if (mode < 0 || mode > 2) mode = 0;
++    if (volume < 0) volume = 0;
++    if (volume > 400) volume = 400;
++    if (noise < 0 || noise > 3) noise = 2;
++    if (mode && !s_mode) s_ask_again = 1;
++    if (mode != 2 || s_mode != 2) s_talked = 0;
++    s_volume = volume;
++    s_auto_level = auto_level != 0;
++    s_noise = noise;
++    s_echo = echo != 0;
++    s_mode = mode;
++    s_set_gen++;
++}
++
++int xbox_mic_mode(void) { return s_mode; }
++
++/* The talk button is down now: called at every poll of it, so it also lets go
++ * when the polls stop (a menu, another window). */
++void xbox_mic_talk(void)
++{
++    s_talk_at = GetTickCount();
++    s_talked = 1;
++}
++
++static int mic_sending(void)
++{
++    return s_mode == 1 || (s_mode == 2 && s_talked && GetTickCount() - s_talk_at < TALK_TAIL_MS);
++}
++
++/* A microphone was opened: what was learned from the one before is over. */
++static void gate_new_mic(void);
++
++static void gate_config(void)
++{
++    const char *e = getenv("RECOMP_XBLC_GATE");
++    static const double DB[4] = { 0.0, 6.0, 10.0, 15.0 };
++    double db = DB[s_noise & 3];
++    if (e && *e)
++        db = atof(e);
++    s_gate_ratio = db > 0.0 ? pow(10.0, db / 20.0) : 0.0;
++    s_gate_stay = pow(10.0, (db < GATE_STAY_DB ? db : GATE_STAY_DB) / 20.0);
++    if (s_gate_ratio > 0.0)
++        fprintf(stderr, "  [XBLC] noise gate %.1f dB over the background "
++                        "(RECOMP_XBLC_GATE)\n", db);
++    else
++        fprintf(stderr, "  [XBLC] noise gate off (RECOMP_XBLC_GATE=0)\n");
++    fflush(stderr);
++}
++
++/* Gate one block of n samples covering ms milliseconds, in place. Returns
++ * nonzero when the block was passed.
++ *
++ * What comes back is the block GATE_AHEAD earlier: the gate opens on the
++ * block that is loud enough, and by then the word has often begun softly
++ * ("s", "h", "f"), so the 40 ms before it are let through as well. */
++static int gate_block(int16_t *pcm, unsigned n, unsigned ms)
++{
++    static int16_t  ahead[GATE_AHEAD][GATE_BLOCK];
++    static unsigned ahead_n, ahead_pos;
++    double sum = 0.0, rms, floor_rms, gain, step;
++    unsigned i;
++    int open;
++
++    if (s_gate_ratio < 0.0)
++        gate_config();
++    if (s_gate_ratio == 0.0 || n == 0)
++        return 1;
++
++    for (i = 0; i < n; i++)
++        sum += (double)pcm[i] * (double)pcm[i];
++    rms = sqrt(sum / (double)n);
++
++    /* A microphone that is starting up, or muted, gives plain zeros. That is
++     * no room: learned as one, it made the real room count as speech for the
++     * three seconds until it was forgotten. */
++    if (rms >= 1.0) {
++        s_gate_hist[s_gate_pos] = rms;
++        s_gate_pos = (s_gate_pos + 1u) % GATE_WINDOW;
++        if (s_gate_n < GATE_WINDOW)
++            s_gate_n++;
++    }
++    floor_rms = rms;
++    for (i = 0; i < s_gate_n; i++)
++        if (s_gate_hist[i] < floor_rms)
++            floor_rms = s_gate_hist[i];
++    /* The quietest block sits a little under the noise's average level. */
++    floor_rms *= 1.5;
++    s_gate_floor = floor_rms;
++
++    /* A word opens the gate with its loudest part; its softer parts, and the
++     * words after it, then only have to be a little over the room. */
++    open = rms > floor_rms * (s_gate_hold_ms ? s_gate_stay : s_gate_ratio)
++        && rms > GATE_MIN_RMS;
++    if (open)
++        s_gate_hold_ms = GATE_HOLD_MS + GATE_AHEAD * ms;   /* the hold counts from the sound itself */
++    else if (s_gate_hold_ms > ms)
++        s_gate_hold_ms -= ms;
++    else
++        s_gate_hold_ms = 0;
++    gain = (open || s_gate_hold_ms) ? 1.0 : 0.0;
++
++    s_gate_blocks++;
++    if (gain > 0.0)
++        s_gate_open_blocks++;
++
++    if (n <= GATE_BLOCK) {
++        if (ahead_n != n) {             /* first block, or the rate changed */
++            memset(ahead, 0, sizeof ahead);
++            ahead_n = n;
++            ahead_pos = 0;
++        }
++        for (i = 0; i < n; i++) {
++            int16_t now = pcm[i];
++            pcm[i] = ahead[ahead_pos][i];
++            ahead[ahead_pos][i] = now;
++        }
++        ahead_pos = (ahead_pos + 1u) % GATE_AHEAD;
++    }
++
++    /* Ramp from the last block's gain to this one across the block. */
++    step = (gain - s_gate_gain) / (double)n;
++    if (s_gate_gain != 1.0 || gain != 1.0) {
++        double g = s_gate_gain;
++        for (i = 0; i < n; i++) {
++            g += step;
++            pcm[i] = (int16_t)((double)pcm[i] * g);
++        }
++    }
++    s_gate_gain = gain;
++    return gain > 0.0;
++}
++
++/* ---- automatic gain ---------------------------------------------------- */
++
++/* The real Communicator has automatic gain control, which XHV switches on
++ * (vendor request index 1). Host mics vary by 40 dB: a laptop mic
++ * speaks at -24 dBFS, an Xbox controller headset at -60 to -65 dBFS even at
++ * full Windows level, which the SC3 codec renders as near silence. After the
++ * gate, the gain brings speech toward -20 dBFS: it learns the speech level
++ * only from blocks the gate passed, so background never pumps it, moves up
++ * at about 13 dB a second and down within a block, stays between 1x
++ * and 100x (+40 dB), and a soft limiter keeps peaks from clipping.
++ * RECOMP_XBLC_AGC=0 turns it off. */
++#define AGC_TARGET_RMS 3277.0           /* -20 dBFS */
++#define AGC_MAX_GAIN   100.0
++
++static int    s_agc_on = -1;
++static double s_agc_level;              /* speech level, rms */
++static double s_agc_gain = 1.0;
++
++static void gate_new_mic(void)
++{
++    s_gate_n = s_gate_pos = 0;
++    s_gate_hold_ms = 0;
++    s_agc_level = 0.0;
++    s_agc_gain = 1.0;
++}
++
++static void agc_block(int16_t *pcm, unsigned n, int passed)
++{
++    double sum = 0.0, rms, want, g0, step;
++    unsigned i;
++
++    if (s_agc_on < 0) {
++        const char *e = getenv("RECOMP_XBLC_AGC");
++        s_agc_on = s_auto_level && !(e && *e == '0');
++        fprintf(stderr, "  [XBLC] automatic gain %s (RECOMP_XBLC_AGC)\n",
++                s_agc_on ? "on, speech to -20 dBFS" : "off");
++        fflush(stderr);
++    }
++    if (!s_agc_on || n == 0)
++        return;
++
++    if (passed) {
++        for (i = 0; i < n; i++)
++            sum += (double)pcm[i] * (double)pcm[i];
++        rms = sqrt(sum / (double)n);
++        if (rms > GATE_MIN_RMS) {
++            /* Loud blocks count at once; quieter ones bring the estimate
++             * down over about a second of speech, so one loud bump (the
++             * headset being handled) does not hold the gain down. */
++            if (rms > s_agc_level)
++                s_agc_level = s_agc_level * 0.5 + rms * 0.5;
++            else
++                s_agc_level = s_agc_level * 0.95 + rms * 0.05;
++        }
++    }
++    want = s_agc_level > 0.0 ? AGC_TARGET_RMS / s_agc_level : 1.0;
++    if (want > AGC_MAX_GAIN) want = AGC_MAX_GAIN;
++    if (want < 1.0) want = 1.0;
++    g0 = s_agc_gain;
++    if (want < s_agc_gain)
++        s_agc_gain = want;                       /* down at once */
++    else
++        s_agc_gain *= want / s_agc_gain > 1.03 ? 1.03 : want / s_agc_gain;
++    step = (s_agc_gain - g0) / (double)n;
++    for (i = 0; i < n; i++) {
++        double v = (double)pcm[i] * (g0 + step * (double)(i + 1));
++        /* Soft limit above -6 dBFS. */
++        if (v > 16384.0)
++            v = 16384.0 + 16383.0 * tanh((v - 16384.0) / 16383.0);
++        else if (v < -16384.0)
++            v = -16384.0 - 16384.0 * tanh((-v - 16384.0) / 16384.0);
++        pcm[i] = (int16_t)v;
++    }
++}
++
++/* The player's microphone volume, after everything else. */
++static void volume_block(int16_t *pcm, unsigned n)
++{
++    int vol = s_volume;
++    unsigned i;
++    if (vol == 100)
++        return;
++    for (i = 0; i < n; i++) {
++        int v = pcm[i] * vol / 100;
++        pcm[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
++    }
++}
++
++/* One line every 30 s: how loud the background is and how often the gate
++ * was open, for tuning RECOMP_XBLC_GATE. */
++static void gate_report(void)
++{
++    static unsigned long last_blocks;
++    static unsigned long last_open;
++    unsigned long b = s_gate_blocks - last_blocks;
++    if (s_gate_ratio <= 0.0 || b < 1500u)          /* 30 s of 20 ms blocks */
++        return;
++    fprintf(stderr, "  [XBLC] gate: background %.0f rms (%.1f dBFS), open %lu%% "
++                    "of the last 30 s; gain %.1fx, speech %.1f dBFS\n", s_gate_floor,
++            s_gate_floor > 0.0 ? 20.0 * log10(s_gate_floor / 32768.0) : -99.0,
++            (s_gate_open_blocks - last_open) * 100u / b, s_agc_gain,
++            s_agc_level > 0.0 ? 20.0 * log10(s_agc_level / 32768.0) : -99.0);
++    fflush(stderr);
++    last_blocks = s_gate_blocks;
++    last_open = s_gate_open_blocks;
++}
++
++/* A microphone turned up so far that it is overloaded all the time (Linux on a
++ * laptop: 100 % and +36 dB of boost) is one long roar. The gate rightly takes
++ * that for the room and never opens, so nobody hears the player, who is not
++ * told why. A room is never this loud: nearly every block of 5 seconds over
++ * -16 dBFS; shouting has gaps. The game is told, and tells the player. */
++#define LOUD_BLOCKS  250u               /* 5 s of 20 ms blocks */
++#define LOUD_RMS     5200.0             /* -16 dBFS */
++
++void (*xbox_mic_loud_hook)(int loud);   /* 1: too loud, 0: right; every block, on the microphone's thread */
++static uint8_t  s_loud_hist[LOUD_BLOCKS];
++static unsigned s_loud_n, s_loud_pos, s_loud_count;
++static int      s_loud;
++
++static void loud_new_mic(void)
++{
++    memset(s_loud_hist, 0, sizeof s_loud_hist);
++    s_loud_n = s_loud_pos = s_loud_count = 0;
++}
++
++static void loud_block(const int16_t *pcm, unsigned n)
++{
++    double sum = 0.0;
++    unsigned i;
++    int now;
++
++    for (i = 0; i < n; i++)
++        sum += (double)pcm[i] * (double)pcm[i];
++    now = n && sum / (double)n > LOUD_RMS * LOUD_RMS;
++    s_loud_count += (unsigned)now - s_loud_hist[s_loud_pos];
++    s_loud_hist[s_loud_pos] = (uint8_t)now;
++    s_loud_pos = (s_loud_pos + 1u) % LOUD_BLOCKS;
++    if (s_loud_n < LOUD_BLOCKS)
++        s_loud_n++;
++    if (s_loud_n < LOUD_BLOCKS)
++        return;
++
++    if (!s_loud && s_loud_count * 10u >= LOUD_BLOCKS * 9u) {
++        s_loud = 1;
++        fprintf(stderr, "  [XBLC] the microphone is overloaded: too loud all the time, nothing is sent\n");
++        fflush(stderr);
++    } else if (s_loud && s_loud_count * 2u < LOUD_BLOCKS) {
++        s_loud = 0;
++        fprintf(stderr, "  [XBLC] the microphone's level is right again\n");
++        fflush(stderr);
++    }
++    if (xbox_mic_loud_hook)
++        xbox_mic_loud_hook(s_loud);     /* the game may start listening later than the microphone */
++}
++
++/* A source of microphone sound gives blocks of 20 ms:
++ *   dev_open   starts it at a rate; 0, or an error number
++ *   dev_read   the next whole block, if there is one: 1, else 0
++ *   dev_close  lets it go
++ * Only the microphone thread calls them. */
++#define CAP_MS       20
++#define CAP_SAMPLES  (24000 * CAP_MS / 1000)
++
++#if defined(_WIN32)
++/* Eight capture buffers that go round, oldest first. */
++#define CAP_BUFS     8
++static HWAVEIN  s_wavein;
++static WAVEHDR  s_hdr[CAP_BUFS];
++static int16_t  s_capbuf[CAP_BUFS][CAP_SAMPLES];
++static unsigned s_cap_next;
++
++static void dev_close(void)
++{
++    int i;
++    if (!s_wavein)
++        return;
++    waveInReset(s_wavein);
++    for (i = 0; i < CAP_BUFS; i++)
++        waveInUnprepareHeader(s_wavein, &s_hdr[i], sizeof s_hdr[i]);
++    waveInClose(s_wavein);
++    s_wavein = NULL;
++}
++
++static unsigned dev_open(unsigned rate)
++{
++    WAVEFORMATEX wf;
++    MMRESULT r;
++    int i;
++
++    memset(&wf, 0, sizeof wf);
++    wf.wFormatTag      = WAVE_FORMAT_PCM;
++    wf.nChannels       = 1;
++    wf.nSamplesPerSec  = rate;
++    wf.wBitsPerSample  = 16;
++    wf.nBlockAlign     = 2;
++    wf.nAvgBytesPerSec = rate * 2u;
++
++    r = waveInGetNumDevs() ? waveInOpen(&s_wavein, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL)
++                           : MMSYSERR_NODRIVER;
++    if (r != MMSYSERR_NOERROR) {
++        s_wavein = NULL;
++        return (unsigned)r;
++    }
++    for (i = 0; i < CAP_BUFS; i++) {
++        memset(&s_hdr[i], 0, sizeof s_hdr[i]);
++        s_hdr[i].lpData = (LPSTR)s_capbuf[i];
++        s_hdr[i].dwBufferLength = rate * CAP_MS / 1000u * 2u;
++        waveInPrepareHeader(s_wavein, &s_hdr[i], sizeof s_hdr[i]);
++        waveInAddBuffer(s_wavein, &s_hdr[i], sizeof s_hdr[i]);
++    }
++    s_cap_next = 0;
++    waveInStart(s_wavein);
++    return 0;
++}
++
++static int dev_read(int16_t *pcm, unsigned n)
++{
++    WAVEHDR *h = &s_hdr[s_cap_next];
++    unsigned got;
++
++    if (!(h->dwFlags & WHDR_DONE))
++        return 0;
++    got = h->dwBytesRecorded / 2u;
++    if (got > n) got = n;
++    memcpy(pcm, h->lpData, got * 2u);
++    memset(pcm + got, 0, (n - got) * 2u);
++    h->dwFlags &= ~WHDR_DONE;
++    h->dwBytesRecorded = 0;
++    waveInAddBuffer(s_wavein, h, sizeof *h);
++    s_cap_next = (s_cap_next + 1u) % CAP_BUFS;
++    return got != 0;                    /* a device that is gone gives them back empty */
++}
++#elif defined(MIC_SDL)
++static SDL_AudioStream *s_sdl_mic;
++
++static void dev_close(void)
++{
++    if (s_sdl_mic)
++        SDL_DestroyAudioStream(s_sdl_mic);
++    s_sdl_mic = NULL;
++}
++
++static unsigned dev_open(unsigned rate)
++{
++    SDL_AudioSpec spec;
++    int count = 0;
++    SDL_AudioDeviceID *list;
++
++    if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO))
++        return 1;
++    list = SDL_GetAudioRecordingDevices(&count);
++    SDL_free(list);
++    if (count < 1)
++        return 6;                       /* what Windows says for none */
++    memset(&spec, 0, sizeof spec);
++    spec.freq = (int)rate;
++    spec.format = SDL_AUDIO_S16;
++    spec.channels = 1;
++    s_sdl_mic = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, NULL, NULL);
++    if (!s_sdl_mic || !SDL_ResumeAudioStreamDevice(s_sdl_mic)) {
++        dev_close();
++        return 2;
++    }
++    return 0;
++}
++
++static int dev_read(int16_t *pcm, unsigned n)
++{
++    if (SDL_GetAudioStreamAvailable(s_sdl_mic) < (int)(n * 2u))
++        return 0;
++    return SDL_GetAudioStreamData(s_sdl_mic, pcm, (int)(n * 2u)) == (int)(n * 2u);
++}
++#elif defined(MIC_AAUDIO)
++/* Android: straight to AAudio, for its "voice communication" input. With it the
++ * phone takes its own speaker's sound out of the microphone; without, the game's
++ * music and shots went out as speech. RECOMP_XBLC_AEC=0: the plain input. */
++static AAudioStream *s_aa;
++static int16_t  s_aa_part[CAP_SAMPLES];
++static unsigned s_aa_n;
++
++static void dev_close(void)
++{
++    if (s_aa)
++        AAudioStream_close(s_aa);
++    s_aa = NULL;
++}
++
++/* Android asks the player the first time; this waits for the answer, on the
++ * microphone's thread only. A no is kept until the player turns the
++ * microphone on again. An app without RECORD_AUDIO in its manifest is told no
++ * without a question. */
++static unsigned dev_open(unsigned rate)
++{
++    static int allowed = -1;
++    const char *e = getenv("RECOMP_XBLC_AEC");
++    AAudioStreamBuilder *b = NULL;
++    aaudio_result_t r;
++
++    if (!SDL_WasInit(SDL_INIT_AUDIO))
++        return 1;                       /* the game is not up yet */
++    if (allowed < 0 || (!allowed && s_ask_again))
++        allowed = SDL_AndroidRequestPermission("android.permission.RECORD_AUDIO") == SDL_TRUE;
++    s_ask_again = 0;
++    if (!allowed)
++        return 5;
++    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK)
++        return 2;
++    AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
++    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
++    AAudioStreamBuilder_setChannelCount(b, 1);
++    AAudioStreamBuilder_setSampleRate(b, (int32_t)rate);
++    AAudioStreamBuilder_setInputPreset(b, (e && *e == '0') || !s_echo ? AAUDIO_INPUT_PRESET_VOICE_RECOGNITION
++                                                         : AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
++    r = AAudioStreamBuilder_openStream(b, &s_aa);
++    AAudioStreamBuilder_delete(b);
++    if (r != AAUDIO_OK) {
++        s_aa = NULL;
++        return 3;
++    }
++    if (AAudioStream_getSampleRate(s_aa) != (int32_t)rate || AAudioStream_getChannelCount(s_aa) != 1
++        || AAudioStream_getFormat(s_aa) != AAUDIO_FORMAT_PCM_I16
++        || AAudioStream_requestStart(s_aa) != AAUDIO_OK) {
++        dev_close();
++        return 4;
++    }
++    s_aa_n = 0;
++    return 0;
++}
++
++static int dev_read(int16_t *pcm, unsigned n)
++{
++    aaudio_result_t r = AAudioStream_read(s_aa, s_aa_part + s_aa_n, (int32_t)(n - s_aa_n), 0);
++
++    if (r > 0)
++        s_aa_n += (unsigned)r;
++    if (s_aa_n < n)
++        return 0;                       /* a headset change ends the stream: no sound, opened again */
++    memcpy(pcm, s_aa_part, n * 2u);
++    s_aa_n = 0;
++    return 1;
++}
++#else
++static void dev_close(void) {}
++static unsigned dev_open(unsigned rate) { (void)rate; return 6; }
++static int dev_read(int16_t *pcm, unsigned n) { (void)pcm; (void)n; return 0; }
++#endif
++
++/* RECOMP_XBLC_MIC=<file.wav>: a recording in place of the microphone, over and
++ * over with a second between, for testing with real speech and nobody there. It
++ * goes the microphone's whole way. 16-bit, any rate; of two channels the left. */
++static int16_t *s_file;
++static unsigned s_file_n, s_file_rate;
++static double   s_file_at;
++static ULONGLONG s_file_t0;
++static unsigned long s_file_blocks;
++
++static unsigned le(const uint8_t *p, int n) { unsigned v = 0; while (n--) v = v << 8 | p[n]; return v; }
++
++static int file_load(const char *path)
++{
++    FILE *f = fopen(path, "rb");
++    uint8_t h[24];
++    unsigned ch = 0, bits = 0, len, i;
++
++    if (!f || fread(h, 1, 12, f) != 12 || memcmp(h, "RIFF", 4) || memcmp(h + 8, "WAVE", 4))
++        goto bad;
++    while (fread(h, 1, 8, f) == 8) {
++        len = le(h + 4, 4);
++        if (!memcmp(h, "fmt ", 4) && len >= 16) {
++            if (fread(h, 1, 16, f) != 16) break;
++            ch = le(h + 2, 2); s_file_rate = le(h + 4, 4); bits = le(h + 14, 2);
++            fseek(f, (long)(len - 16 + (len & 1)), SEEK_CUR);
++        } else if (!memcmp(h, "data", 4)) {
++            if (bits != 16 || ch < 1 || ch > 2 || s_file_rate < 1000 || len > 0x8000000u) break;
++            s_file = (int16_t *)malloc(len + 4u);
++            if (!s_file) break;
++            s_file_n = (unsigned)(fread(s_file, 2u * ch, len / (2u * ch), f));
++            for (i = 0; ch == 2 && i < s_file_n; i++) s_file[i] = s_file[2 * i];
++            break;
++        } else
++            fseek(f, (long)(len + (len & 1)), SEEK_CUR);
++    }
++bad:
++    if (f) fclose(f);
++    return s_file && s_file_n > 1;
++}
++
++static int file_read(int16_t *pcm, unsigned n, unsigned rate)
++{
++    unsigned i;
++    if (GetTickCount64() - s_file_t0 < s_file_blocks * CAP_MS)
++        return 0;
++    s_file_blocks++;
++    for (i = 0; i < n; i++) {
++        unsigned k = (unsigned)s_file_at;
++        double t = s_file_at - k;
++        pcm[i] = k + 1u < s_file_n ? (int16_t)(s_file[k] * (1.0 - t) + s_file[k + 1u] * t) : 0;
++        s_file_at += (double)s_file_rate / rate;
++        if (s_file_at >= (double)s_file_n + s_file_rate) s_file_at = 0.0;
++    }
++    return 1;
++}
++
++/* RECOMP_XBLC_MIC_WAV=<file>: record the microphone as a stereo WAV, left
++ * as captured and right after the high-pass and the noise gate (what the
++ * console is given),
++ * for RECOMP_XBLC_MIC_WAV_SECS seconds (default 300). The header's sizes
++ * are rewritten every second, so the file plays even if the game is
++ * killed. */
++static FILE    *s_wav;
++static int      s_wav_state = -1;       /* -1 not checked, 0 off, 1 recording */
++static unsigned long s_wav_frames, s_wav_max, s_wav_rate;
++
++static void wav_header(unsigned long frames)
++{
++    uint8_t h[44];
++    unsigned long data = frames * 4ul;
++    memcpy(h, "RIFF", 4);
++    h[4] = (uint8_t)(data + 36); h[5] = (uint8_t)((data + 36) >> 8);
++    h[6] = (uint8_t)((data + 36) >> 16); h[7] = (uint8_t)((data + 36) >> 24);
++    memcpy(h + 8, "WAVEfmt ", 8);
++    h[16] = 16; h[17] = h[18] = h[19] = 0;
++    h[20] = 1; h[21] = 0;                       /* PCM */
++    h[22] = 2; h[23] = 0;                       /* stereo */
++    h[24] = (uint8_t)s_wav_rate; h[25] = (uint8_t)(s_wav_rate >> 8);
++    h[26] = (uint8_t)(s_wav_rate >> 16); h[27] = 0;
++    h[28] = (uint8_t)(s_wav_rate * 4); h[29] = (uint8_t)((s_wav_rate * 4) >> 8);
++    h[30] = (uint8_t)((s_wav_rate * 4) >> 16); h[31] = 0;
++    h[32] = 4; h[33] = 0; h[34] = 16; h[35] = 0;
++    memcpy(h + 36, "data", 4);
++    h[40] = (uint8_t)data; h[41] = (uint8_t)(data >> 8);
++    h[42] = (uint8_t)(data >> 16); h[43] = (uint8_t)(data >> 24);
++    fseek(s_wav, 0, SEEK_SET);
++    fwrite(h, 1, sizeof h, s_wav);
++    fseek(s_wav, 0, SEEK_END);
++}
++
++static void wav_write(const int16_t *raw, const int16_t *gated, unsigned n,
++                      unsigned rate)
++{
++    int16_t st[2 * 480];
++    unsigned i;
++
++    if (s_wav_state < 0) {
++        const char *p = getenv("RECOMP_XBLC_MIC_WAV");
++        const char *s = getenv("RECOMP_XBLC_MIC_WAV_SECS");
++        s_wav_state = 0;
++        if (p && *p && (s_wav = fopen(p, "wb")) != NULL) {
++            s_wav_rate = rate;
++            s_wav_max = (unsigned long)rate * (unsigned long)(s && atoi(s) > 0 ? atoi(s) : 300);
++            wav_header(0);
++            s_wav_state = 1;
++            fprintf(stderr, "  [XBLC] recording the microphone to %s "
++                            "(left as captured, right after the gate)\n", p);
++            fflush(stderr);
++        }
++    }
++    if (s_wav_state != 1 || rate != s_wav_rate || n > 480)
++        return;
++    for (i = 0; i < n; i++) {
++        st[2 * i] = raw[i];
++        st[2 * i + 1] = gated[i];
++    }
++    fwrite(st, 4, n, s_wav);
++    s_wav_frames += n;
++    if (s_wav_frames / rate != (s_wav_frames - n) / rate || s_wav_frames >= s_wav_max)
++        wav_header(s_wav_frames);
++    if (s_wav_frames >= s_wav_max) {
++        fclose(s_wav);
++        s_wav = NULL;
++        s_wav_state = 0;
++        fprintf(stderr, "  [XBLC] microphone recording finished\n");
++        fflush(stderr);
++    }
++}
++
++/* The microphone's thread. One that is not there, or was pulled out, is looked
++ * for again every two seconds; the last few changes are not logged, for one
++ * with a bad contact. */
++#define MIC_RETRY_MS 2000u              /* between looks for a microphone */
++#define MIC_DEAD_MS  1000u              /* no sound for this long: unplugged */
++#define MIC_LOG_MOST 40
++
++static void mic_say(const char *what, unsigned a, unsigned b)
++{
++    static int said;
++    if (said++ >= MIC_LOG_MOST)
++        return;
++    fprintf(stderr, "  [XBLC] ");
++    fprintf(stderr, what, a, b);
++    fprintf(stderr, "\n");
++    fflush(stderr);
++}
++
++static DWORD WINAPI mic_thread(LPVOID unused)
++{
++    static int16_t raw[CAP_SAMPLES], pcm[CAP_SAMPLES];
++    unsigned open_rate = 0;             /* 0: not open */
++    int missing = 0, tried = 0, sent = 0;
++    int echo = s_echo;
++    unsigned gen = s_set_gen;
++    ULONGLONG last_try = 0, heard = 0;
++
++    (void)unused;
++    for (;;) {
++        unsigned rate = s_rate, n;
++        ULONGLONG now = GetTickCount64();
++
++        if (!s_mode) {                  /* off: nothing is open, nothing is kept */
++            if (open_rate) {
++                if (!s_file) dev_close();
++                open_rate = 0;
++                mic_say("the microphone is closed: turned off", 0, 0);
++            }
++            EnterCriticalSection(&s_ring_lock);
++            s_ring_count = 0;
++            s_ring_flowing = 0;
++            LeaveCriticalSection(&s_ring_lock);
++            if (s_loud) {
++                s_loud = 0;
++                if (xbox_mic_loud_hook) xbox_mic_loud_hook(0);
++            }
++            missing = tried = 0;
++            Sleep(20);
++            continue;
++        }
++        if (gen != s_set_gen) {
++            gen = s_set_gen;
++            s_gate_ratio = -1.0;        /* read again at the next block */
++            s_agc_on = -1;
++            if (echo != s_echo) {
++                echo = s_echo;
++#if defined(MIC_AAUDIO)
++                if (open_rate && !s_file) { dev_close(); open_rate = 0; tried = 0; }
++#endif
++            }
++        }
++
++        if (open_rate && !s_file && now - heard > MIC_DEAD_MS) {
++            mic_say("the microphone stopped", 0, 0);
++            dev_close();
++            open_rate = 0;
++            last_try = now;
++        }
++        if (open_rate && open_rate != rate) {
++            if (!s_file) dev_close();
++            open_rate = 0;
++            tried = 0;                  /* at once: only the rate changed */
++        }
++        if (!open_rate) {
++            unsigned err = 0;
++            if (tried && now - last_try < MIC_RETRY_MS) {
++                Sleep(20);
++                continue;
++            }
++            if (!s_file) err = dev_open(rate);
++            now = GetTickCount64();     /* opening can take a while */
++            tried = 1;
++            last_try = now;
++            if (err) {
++                if (!missing)
++                    mic_say("no microphone (%u Hz: error %u); the headset sends "
++                            "silence until there is one", rate, err);
++                missing = 1;
++                continue;
++            }
++            missing = 0;
++            open_rate = rate;
++            heard = now;
++            s_file_t0 = now;
++            s_file_blocks = 0;
++            gate_new_mic();
++            loud_new_mic();
++            mic_say(s_file ? "recording in place of the microphone, at %u Hz"
++                           : "microphone open at %u Hz", rate, 0);
++        }
++        n = open_rate * CAP_MS / 1000u;
++        while (s_file ? file_read(raw, n, open_rate) : dev_read(raw, n)) {
++            heard = GetTickCount64();
++            memcpy(pcm, raw, n * 2u);
++            highpass_block(pcm, n, open_rate);
++            loud_block(pcm, n);
++            agc_block(pcm, n, gate_block(pcm, n, CAP_MS));
++            volume_block(pcm, n);
++            gate_report();
++            wav_write(raw, pcm, n, open_rate);
++            if (mic_sending()) {
++                if (!sent && s_mode == 2) mic_say("push to talk: sending", 0, 0);
++                sent = 1;
++                ring_push(pcm, n);
++            } else
++                sent = 0;
++        }
++        Sleep(2);
++    }
++}
++
++void usb_xblc_start(void)
++{
++    static int started;
++    const char *e = getenv("RECOMP_XBLC_MIC");
++    HANDLE th;
++
++    if (started++)
++        return;
++    InitializeCriticalSection(&s_ring_lock);
++    s_tone = e && strcmp(e, "tone") == 0;
++    if (s_tone) {
++        mic_say("microphone replaced by a test tone (RECOMP_XBLC_MIC=tone)", 0, 0);
++        return;
++    }
++    if (e && strcmp(e, "0") == 0) {
++        mic_say("microphone off (RECOMP_XBLC_MIC=0)", 0, 0);
++        return;
++    }
++    if (e && strstr(e, ".wav") && !file_load(e)) {
++        mic_say("RECOMP_XBLC_MIC: not a 16-bit WAV file; the headset sends silence", 0, 0);
++        return;
++    }
++    th = CreateThread(NULL, 0, mic_thread, NULL, 0, NULL);
++    if (th) CloseHandle(th);
++}
++
++/* RECOMP_XBLC_MIC=tone: a test signal in place of the microphone, for
++ * checking the voice path with nobody talking. Bursts of a warbling tone,
++ * 400 ms on and 300 ms off, so a voice-activity detector hears "speech" with
++ * gaps between. */
++static void tone_fill(int16_t *pcm, unsigned n)
++{
++    static double phase;
++    static unsigned long t;           /* samples since start */
++    unsigned i;
++
++    /* RECOMP_XBLC_TONE_HZ sets the base pitch (default 180), so two
++     * machines sending tones at once can be told apart in a recording. */
++    static double base = -1.0;
++    if (base < 0.0) {
++        const char *e = getenv("RECOMP_XBLC_TONE_HZ");
++        base = e && atof(e) > 50.0 ? atof(e) : 180.0;
++    }
++    for (i = 0; i < n; i++, t++) {
++        double sec = (double)t / (double)s_rate;
++        unsigned long ms = (unsigned long)(sec * 1000.0) % 700ul;
++        double f = base + base / 3.0 * sin(sec * 2.0 * 3.14159265 * 3.0);
++        phase += 2.0 * 3.14159265 * f / (double)s_rate;
++        if (phase > 2.0 * 3.14159265) phase -= 2.0 * 3.14159265;
++        pcm[i] = ms < 400ul
++               ? (int16_t)(6000.0 * (sin(phase) + 0.5 * sin(2.0 * phase)
++                                     + 0.25 * sin(3.0 * phase)))
++               : 0;
++    }
++}
++
++/* ---- isochronous data -------------------------------------------------- */
++
++int usb_xblc_mic_frame(uint8_t *out, int max)
++{
++    /* One millisecond of samples. 11025 and 22050 Hz do not divide into
++     * whole milliseconds, so the remainder is carried and a frame now and
++     * then has one sample more, as the device does it. */
++    static unsigned carry;
++    unsigned n = s_rate / 1000u, got;
++    int16_t pcm[24];
++
++    carry += s_rate % 1000u;
++    if (carry >= 1000u) {
++        carry -= 1000u;
++        n++;
++    }
++    if (n > 24u) n = 24u;
++    if ((int)(n * 2u) > max)
++        n = (unsigned)max / 2u;
++
++    if (!s_mode || (s_tone && !mic_sending())) {
++        memset(out, 0, n * 2u);
++        s_mic_frames++;
++        return (int)(n * 2u);
++    }
++    if (s_tone) {
++        tone_fill(pcm, n);
++        s_mic_frames++;
++        memcpy(out, pcm, n * 2u);
++        return (int)(n * 2u);
++    }
++    got = ring_pop(pcm, n);
++    if (got < n) {
++        memset(pcm + got, 0, (n - got) * sizeof pcm[0]);
++        if (mic_sending())
++            s_mic_underruns++;
++    }
++    s_mic_frames++;
++    memcpy(out, pcm, n * 2u);
++    return (int)(n * 2u);
++}
++
++/* ---- the earpiece -------------------------------------------------------- */
++
++/* With a Communicator plugged in, XHV mixes the voices of the other players
++ * into the headset and sends them down the earpiece endpoint, one
++ * millisecond of 16-bit mono PCM a frame at the device's rate (32 bytes at
++ * 16 kHz). On the recomp that stream is silent: the headset mix becomes
++ * earpiece PCM through a GP DSP effect (SRC) that is not emulated. It is
++ * not needed either: with the title's voice output set to "speakers", XHV sends
++ * the other players' voices through the normal game sound instead. On "headset"
++ * they are routed through that effect and arrive as crackle, so the host makes
++ * the title choose the speakers (examples/halo2/voice, change 1).
++ *
++ * So playback is off by default; RECOMP_XBLC_EARPIECE=1 turns it on, for
++ * the day the earpiece carries audio. It plays through the host's default
++ * sound output in 20 ms buffers. The console's frame clock and the sound
++ * card's clock are never exactly equal, so the queue is kept under 120 ms:
++ * a starved queue gets 20 ms of silence put in front, and a full one drops
++ * a buffer.
++ * RECOMP_XBLC_EAR_WAV=<file> records the stream (mono, RECOMP_XBLC_EAR_WAV_SECS
++ * seconds, default 300). */
++#if defined(_WIN32)
++#define EAR_BUFS     12
++#define EAR_MS       20
++#define EAR_SAMPLES  (24000 * EAR_MS / 1000)
++#define EAR_MAX_Q    6                  /* 120 ms */
++static HWAVEOUT s_waveout;
++static WAVEHDR  s_ehdr[EAR_BUFS];
++static int16_t  s_ebuf[EAR_BUFS][EAR_SAMPLES];
++static int16_t  s_epend[EAR_SAMPLES];
++static unsigned s_epend_n, s_ear_rate;
++static int      s_ear_on = -1;
++static unsigned long s_ear_dropped, s_ear_padded;
++
++static void ear_close(void)
++{
++    int i;
++    if (!s_waveout)
++        return;
++    waveOutReset(s_waveout);
++    for (i = 0; i < EAR_BUFS; i++)
++        waveOutUnprepareHeader(s_waveout, &s_ehdr[i], sizeof s_ehdr[i]);
++    waveOutClose(s_waveout);
++    s_waveout = NULL;
++    s_ear_rate = 0;
++}
++
++static void ear_open(unsigned rate)
++{
++    WAVEFORMATEX wf;
++    MMRESULT r;
++    int i;
++
++    ear_close();
++    memset(&wf, 0, sizeof wf);
++    wf.wFormatTag      = WAVE_FORMAT_PCM;
++    wf.nChannels       = 1;
++    wf.nSamplesPerSec  = rate;
++    wf.wBitsPerSample  = 16;
++    wf.nBlockAlign     = 2;
++    wf.nAvgBytesPerSec = rate * 2u;
++    r = waveOutOpen(&s_waveout, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL);
++    if (r != MMSYSERR_NOERROR) {
++        static int warned;
++        s_waveout = NULL;
++        s_ear_rate = rate;              /* don't retry every frame */
++        if (!warned++) {
++            fprintf(stderr, "  [XBLC] no sound output for the earpiece "
++                            "(waveOutOpen %u Hz: error %u)\n", rate, (unsigned)r);
++            fflush(stderr);
++        }
++        return;
++    }
++    for (i = 0; i < EAR_BUFS; i++) {
++        memset(&s_ehdr[i], 0, sizeof s_ehdr[i]);
++        s_ehdr[i].lpData = (LPSTR)s_ebuf[i];
++        s_ehdr[i].dwBufferLength = rate * EAR_MS / 1000u * 2u;
++        waveOutPrepareHeader(s_waveout, &s_ehdr[i], sizeof s_ehdr[i]);
++    }
++    s_ear_rate = rate;
++    s_epend_n = 0;
++    fprintf(stderr, "  [XBLC] earpiece playing through the default sound "
++                    "output at %u Hz (RECOMP_XBLC_EARPIECE)\n", rate);
++    fflush(stderr);
++}
++
++static int ear_free_buf(int *queued)
++{
++    int i, free_i = -1;
++    *queued = 0;
++    for (i = 0; i < EAR_BUFS; i++) {
++        if (s_ehdr[i].dwFlags & WHDR_INQUEUE)
++            (*queued)++;
++        else if (free_i < 0)
++            free_i = i;
++    }
++    return free_i;
++}
++
++static void ear_queue(const int16_t *pcm, unsigned n)
++{
++    int queued, b = ear_free_buf(&queued);
++    if (b < 0 || queued >= EAR_MAX_Q) {
++        s_ear_dropped++;
++        return;
++    }
++    if (queued == 0) {
++        /* Starting, or starved: put 20 ms of silence ahead so the next
++         * buffer has time to arrive before this one runs out. */
++        memset(s_ebuf[b], 0, n * 2u);
++        waveOutWrite(s_waveout, &s_ehdr[b], sizeof s_ehdr[b]);
++        s_ear_padded++;
++        b = ear_free_buf(&queued);
++        if (b < 0)
++            return;
++    }
++    memcpy(s_ebuf[b], pcm, n * 2u);
++    waveOutWrite(s_waveout, &s_ehdr[b], sizeof s_ehdr[b]);
++}
++
++static void ear_play(const int16_t *pcm, unsigned n)
++{
++    unsigned block, i;
++
++    if (s_ear_on < 0) {
++        const char *e = getenv("RECOMP_XBLC_EARPIECE");
++        s_ear_on = e && *e == '1';
++    }
++    if (!s_ear_on)
++        return;
++    if (s_ear_rate != s_rate)
++        ear_open(s_rate);
++    if (!s_waveout)
++        return;
++    block = s_rate * EAR_MS / 1000u;
++    for (i = 0; i < n; i++) {
++        s_epend[s_epend_n++] = pcm[i];
++        if (s_epend_n >= block) {
++            ear_queue(s_epend, block);
++            s_epend_n = 0;
++        }
++    }
++}
++#else
++static void ear_play(const int16_t *pcm, unsigned n) { (void)pcm; (void)n; }
++#endif
++
++static FILE    *s_ewav;
++static int      s_ewav_state = -1;
++static unsigned long s_ewav_frames, s_ewav_max, s_ewav_rate;
++
++static void ewav_header(unsigned long frames)
++{
++    uint8_t h[44];
++    unsigned long data = frames * 2ul, r = s_ewav_rate;
++    memcpy(h, "RIFF", 4);
++    h[4] = (uint8_t)(data + 36); h[5] = (uint8_t)((data + 36) >> 8);
++    h[6] = (uint8_t)((data + 36) >> 16); h[7] = (uint8_t)((data + 36) >> 24);
++    memcpy(h + 8, "WAVEfmt ", 8);
++    h[16] = 16; h[17] = h[18] = h[19] = 0;
++    h[20] = 1; h[21] = 0;                       /* PCM */
++    h[22] = 1; h[23] = 0;                       /* mono */
++    h[24] = (uint8_t)r; h[25] = (uint8_t)(r >> 8); h[26] = (uint8_t)(r >> 16); h[27] = 0;
++    h[28] = (uint8_t)(r * 2); h[29] = (uint8_t)((r * 2) >> 8);
++    h[30] = (uint8_t)((r * 2) >> 16); h[31] = 0;
++    h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0;
++    memcpy(h + 36, "data", 4);
++    h[40] = (uint8_t)data; h[41] = (uint8_t)(data >> 8);
++    h[42] = (uint8_t)(data >> 16); h[43] = (uint8_t)(data >> 24);
++    fseek(s_ewav, 0, SEEK_SET);
++    fwrite(h, 1, sizeof h, s_ewav);
++    fseek(s_ewav, 0, SEEK_END);
++}
++
++static void ewav_write(const int16_t *pcm, unsigned n)
++{
++    if (s_ewav_state < 0) {
++        const char *p = getenv("RECOMP_XBLC_EAR_WAV");
++        const char *s = getenv("RECOMP_XBLC_EAR_WAV_SECS");
++        s_ewav_state = 0;
++        if (p && *p && (s_ewav = fopen(p, "wb")) != NULL) {
++            s_ewav_rate = s_rate;
++            s_ewav_max = (unsigned long)s_rate * (unsigned long)(s && atoi(s) > 0 ? atoi(s) : 300);
++            ewav_header(0);
++            s_ewav_state = 1;
++            fprintf(stderr, "  [XBLC] recording the earpiece to %s\n", p);
++            fflush(stderr);
++        }
++    }
++    if (s_ewav_state != 1 || s_rate != s_ewav_rate)
++        return;
++    fwrite(pcm, 2, n, s_ewav);
++    s_ewav_frames += n;
++    if (s_ewav_frames / s_ewav_rate != (s_ewav_frames - n) / s_ewav_rate
++        || s_ewav_frames >= s_ewav_max)
++        ewav_header(s_ewav_frames);
++    if (s_ewav_frames >= s_ewav_max) {
++        fclose(s_ewav);
++        s_ewav = NULL;
++        s_ewav_state = 0;
++        fprintf(stderr, "  [XBLC] earpiece recording finished\n");
++        fflush(stderr);
++    }
++}
++
++void usb_xblc_speaker_frame(const uint8_t *data, int len)
++{
++    int16_t pcm[32];
++    unsigned n = (unsigned)(len > 0 ? len : 0) / 2u, i;
++
++    s_speaker_frames++;
++    if (n > 32u)
++        n = 32u;
++    for (i = 0; i < n; i++)
++        pcm[i] = (int16_t)(data[2 * i] | (data[2 * i + 1] << 8));
++    ewav_write(pcm, n);
++    ear_play(pcm, n);
++#if defined(_WIN32)
++    {
++        /* One line a minute: how the earpiece queue is coping. */
++        static unsigned long last;
++        if (s_waveout && s_speaker_frames - last >= 60000ul) {
++            fprintf(stderr, "  [XBLC] earpiece: %lu buffers dropped, %lu padded "
++                            "in total\n", s_ear_dropped, s_ear_padded);
++            fflush(stderr);
++            last = s_speaker_frames;
++        }
++    }
++#endif
++}
++
++void usb_xblc_stats(unsigned long *mic_frames, unsigned long *mic_underruns,
++                    unsigned long *speaker_frames, unsigned *rate)
++{
++    *mic_frames = s_mic_frames;
++    *mic_underruns = s_mic_underruns;
++    *speaker_frames = s_speaker_frames;
++    *rate = s_rate;
++}
++
++/* ---- control transfers ------------------------------------------------- */
++
++#define REQ_GET_STATUS         0x00
++#define REQ_CLEAR_FEATURE      0x01
++#define REQ_SET_FEATURE        0x03
++#define REQ_SET_ADDRESS        0x05
++#define REQ_GET_DESCRIPTOR     0x06
++#define REQ_GET_CONFIGURATION  0x08
++#define REQ_SET_CONFIGURATION  0x09
++#define REQ_GET_INTERFACE      0x0A
++#define REQ_SET_INTERFACE      0x0B
++
++static int copy_out(uint8_t *out, int max, const uint8_t *src, int len,
++                    uint16_t wLength)
++{
++    if (len > (int)wLength) len = (int)wLength;
++    if (len > max)          len = max;
++    if (len > 0)            memcpy(out, src, (size_t)len);
++    return len;
++}
++
++int usb_xblc_control(const UsbSetup *setup, uint8_t *out, int max)
++{
++    int is_in = (setup->bmRequestType & 0x80) != 0;
++    int type  = (setup->bmRequestType >> 5) & 3;   /* 0 standard, 2 vendor */
++
++    if (trace_on()) {
++        fprintf(stderr, "  [XBLC] SETUP %02X %02X value %04X index %04X len %u\n",
++                setup->bmRequestType, setup->bRequest, setup->wValue,
++                setup->wIndex, setup->wLength);
++        fflush(stderr);
++    }
++
++    if (type == 0) {
++        switch (setup->bRequest) {
++        case REQ_GET_DESCRIPTOR:
++            switch (setup->wValue >> 8) {
++            case 0x01:
++                return copy_out(out, max, s_device_desc,
++                                (int)sizeof s_device_desc, setup->wLength);
++            case 0x02:
++                return copy_out(out, max, s_config_desc,
++                                (int)sizeof s_config_desc, setup->wLength);
++            default:
++                return -1;              /* no strings, nothing else */
++            }
++
++        case REQ_SET_ADDRESS:
++            s_address = (uint8_t)(setup->wValue & 0x7F);
++            return 0;
++
++        case REQ_SET_CONFIGURATION:
++            s_configuration = (uint8_t)(setup->wValue & 0xFF);
++            fprintf(stderr, "  [XBLC] configured (%u) at address %u\n",
++                    s_configuration, s_address);
++            fflush(stderr);
++            return 0;
++
++        case REQ_GET_CONFIGURATION:
++            if (!is_in || max < 1) return -1;
++            out[0] = s_configuration;
++            return 1;
++
++        case REQ_GET_INTERFACE:
++            if (!is_in || max < 1) return -1;
++            out[0] = 0;                 /* one alternate setting each */
++            return 1;
++
++        case REQ_GET_STATUS:
++            if (!is_in || max < 2) return -1;
++            out[0] = 0; out[1] = 0;
++            return 2;
++
++        case REQ_CLEAR_FEATURE:
++        case REQ_SET_FEATURE:
++        case REQ_SET_INTERFACE:
++            return 0;
++
++        default:
++            return -1;
++        }
++    }
++
++    /* Vendor, to the device: 41 03 SET_FEATURE.
++     *   index 0: sample rate, value & 0xFF indexing s_rates
++     *   index 1: automatic gain control on/off, accepted and ignored */
++    if (type == 2 && !is_in && setup->bRequest == REQ_SET_FEATURE) {
++        if (setup->wIndex == 0) {
++            unsigned i = setup->wValue & 0xFFu;
++            if (i < sizeof s_rates / sizeof s_rates[0]) {
++                if (s_rate != s_rates[i]) {
++                    fprintf(stderr, "  [XBLC] sample rate %u Hz\n", s_rates[i]);
++                    fflush(stderr);
++                }
++                s_rate = s_rates[i];
++            }
++            return 0;
++        }
++        if (setup->wIndex == 1)
++            return 0;
++    }
++
++    fprintf(stderr, "  [XBLC] unhandled request %02X %02X value %04X index %04X\n",
++            setup->bmRequestType, setup->bRequest, setup->wValue, setup->wIndex);
++    fflush(stderr);
++    return -1;
++}
+diff --git a/src/usb/usb_xblc.h b/src/usb/usb_xblc.h
+new file mode 100644
+index 0000000..d3b0156
+--- /dev/null
++++ b/src/usb/usb_xblc.h
+@@ -0,0 +1,64 @@
++/*
++ * usb_xblc.h -- an Xbox Live Communicator, the console's voice headset.
++ *
++ * A USB 1.1 audio device with two interfaces of Microsoft's class 0x78: a
++ * speaker on isochronous OUT endpoint 0x04 and a microphone on isochronous IN
++ * endpoint 0x85, 48 bytes a frame each, 16-bit mono PCM at a rate the host
++ * picks with a vendor request (8000, 11025, 16000, 22050 or 24000 Hz).
++ *
++ * The title's own XAPI drives it through the OHCI model and its XHV library
++ * does the voice chat, exactly as on a console; this file only has to be the
++ * device. The microphone is the PC's default recording device. What the
++ * console sends to the earpiece is counted and dropped for now: on hardware
++ * it comes out of a DSP effect the APU model does not run, so it is silence,
++ * and the title already plays voice through the speakers.
++ *
++ * Written from the device's descriptors as captured on the Xbox Dev Wiki and
++ * from xemu's hw/xbox/xblc.c, which emulates the same device.
++ */
++#ifndef XBOX_USB_XBLC_H
++#define XBOX_USB_XBLC_H
++
++#include <stdint.h>
++#include "usb_setup.h"              /* UsbSetup */
++
++/* Answer a control request. Same contract as usb_gamepad_control: bytes
++ * written, or -1 for a stall. */
++int usb_xblc_control(const UsbSetup *setup, uint8_t *out, int max);
++
++/* The address the host gave the headset, 0 until SET_ADDRESS, and whether it
++ * has been configured. */
++uint8_t usb_xblc_address(void);
++int usb_xblc_configured(void);
++
++/* One frame of microphone, for an isochronous IN packet of at most `max`
++ * bytes. Returns the byte count written: one millisecond of samples at the
++ * current rate, silence when the host microphone has nothing. */
++int usb_xblc_mic_frame(uint8_t *out, int max);
++
++/* One frame for the earpiece, from an isochronous OUT packet. */
++void usb_xblc_speaker_frame(const uint8_t *data, int len);
++
++/* The headset is plugged in: start the microphone's thread. The microphone
++ * itself is opened only once xbox_mic_set turns it on; until then the headset
++ * sends silence. */
++void usb_xblc_start(void);
++
++/* Set by the game: the microphone is overloaded and nothing is sent (1), or
++ * its level is right (0). Called 50 times a second on the microphone's thread. */
++extern void (*xbox_mic_loud_hook)(int loud);
++
++/* The player's choices. mode: 0 off (the microphone is closed; the start), 1
++ * always on, 2 push to talk (open, but sent only while xbox_mic_talk is being
++ * called, and 0.3 s after). volume in percent; auto_level: bring any voice to
++ * the same level; noise: the noise gate, 0 off, 1 low, 2 medium, 3 high;
++ * echo: Android, take the game's own sound out. Any time, any thread. */
++void xbox_mic_set(int mode, int volume, int auto_level, int noise, int echo);
++int  xbox_mic_mode(void);
++void xbox_mic_talk(void);
++
++/* Counters for RECOMP_USB_STATS. */
++void usb_xblc_stats(unsigned long *mic_frames, unsigned long *mic_underruns,
++                    unsigned long *speaker_frames, unsigned *rate);
++
++#endif /* XBOX_USB_XBLC_H */
+-- 
+2.56.1.windows.1
+

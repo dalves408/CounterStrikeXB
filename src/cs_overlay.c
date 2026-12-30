@@ -32,9 +32,11 @@
 #include "cs_d3d11.h"
 #include "cs_diag.h"
 #include "cs_mouse.h"
+#include "cs_bot.h"
 #include "cs_wide.h"
 #include "cs_ui.h"
 #include "cs_keys.h"
+#include "cs_voice.h"
 #include "video/video_player.h"
 
 extern void xbox_InputKeysClear(void);      /* toolkit input/keyboard.c */
@@ -44,7 +46,7 @@ extern void mkb_set_enabled(int on);         /* toolkit input/mkb_input.c: mouse
 extern int  xbox_InputKeyFaceButton(int vk); /* toolkit input/keyboard.c: 0 A, 1 B, ... or -1 */
 extern void xbox_InputSetHold(int on);      /* toolkit input/xinput_device.c */
 extern int  xbox_FramebufferKeyDown(int vk); /* toolkit input/keyboard.c: a key or mouse button held */
-extern DWORD xbox_InputHostPad(DWORD port, XINPUT_STATE *st);   /* Xbox pad, else an SDL3 one (PlayStation, ...) */
+extern DWORD xbox_InputHostPad(DWORD port, XINPUT_STATE *st);   /* any controller, through SDL3 */
 
 /* Port 0's state as the toolkit hands it to the title (input/xinput_xbox.h,
  * mirrored here: that header brings the Xbox's own Windows types). */
@@ -56,16 +58,15 @@ typedef struct CsPadState {
 } CsPadState;
 #define PAD_START 0x0010
 #define PAD_BACK  0x0020
-extern void xbox_InputSetPort0Filter(void (*filter)(CsPadState *));
 
 enum { MODE_QUIT, MODE_SETTINGS, MODE_LIVE };   /* MODE_LIVE: Xbox Live refused for mouse aim or widescreen */
 #define VK_LIVE_NOTICE 0x97                     /* unassigned: posted to open MODE_LIVE */
-enum { IT_SCALE, IT_FULLSCREEN, IT_STRETCH, IT_WIDE, IT_VSYNC, IT_RATE, IT_MSAA, IT_ANISO, IT_HIRES,
-       IT_MOUSE, IT_MSENS, IT_MINV, IT_PADS, IT_CLOSE, IT_QUIT, IT_COUNT };
+enum { IT_SCALE, IT_FULLSCREEN, IT_STRETCH, IT_WIDE, IT_VSYNC, IT_RATE, IT_MSAA, IT_ANISO, IT_HIRES, IT_RENDER,
+       IT_MOUSE, IT_MSENS, IT_MINV, IT_PADS, IT_VOICE, IT_CLOSE, IT_QUIT, IT_COUNT };
 static const char *const ITEM_LABEL[IT_COUNT] = {
     "Render scale", "Fullscreen", "Stretch image", "Widescreen", "VSync", "Frame rate cap",
-    "Anti-aliasing", "Anisotropic filtering", "Hi-res textures",
-    "Mouse aim", "Sensitivity", "Invert", "Other controllers", "Back to the game", "Quit Counter-Strike" };
+    "Anti-aliasing", "Anisotropic filtering", "Hi-res textures", "Drawn with",
+    "Mouse aim", "Sensitivity", "Invert", "Controllers", "Microphone", "Back to the game", "Quit Counter-Strike" };
 static const char *const MOUSE_AIM[2] = { "Off", "On" };
 static const char *const OFFON[2] = { "Off", "On" };
 static const char *const STRETCH[2] = { "Off (4:3)", "On (fill the window)" };
@@ -95,7 +96,7 @@ static RECT s_row[IT_COUNT], s_btn[2];
 /* Where the last drawing put things, in the game window's client coordinates
  * (the menu covers it exactly), for the mouse. */
 static RECT s_prev_r[IT_COUNT], s_next_r[IT_COUNT], s_tab_r[2], s_reset_r;
-static RECT s_slot_r[INPUT_CONTROL_COUNT][CSK_SLOTS];      /* by action row */
+static RECT s_slot_r[CSK_CONTROLS][CSK_SLOTS];      /* by action row */
 static WNDPROC s_game_proc;                 /* the game window's own procedure (subclassed while open) */
 static WORD s_pad_prev;
 static DWORD s_pad_repeat;
@@ -114,7 +115,13 @@ static int item_count(int i)
     case IT_MSENS: return CS_SET_SENSES;
     case IT_WIDE:  return 2;
     case IT_FULLSCREEN: case IT_STRETCH: case IT_VSYNC: case IT_HIRES: case IT_MOUSE: case IT_MINV: return 2;
-    case IT_PADS: return 3;
+    case IT_PADS: return 2;
+#ifdef _WIN32
+    case IT_RENDER: return CS_RENDERERS;
+#else
+    case IT_RENDER: return 1;                     /* Vulkan is the only one here */
+#endif
+    case IT_VOICE: return 3;
     }
     return 0;
 }
@@ -136,7 +143,11 @@ static int item_get(int i)
     case IT_MOUSE: return s->mouse_aim;
     case IT_MSENS: return cs_settings_index(CS_SET_SENS_PCT, CS_SET_SENSES, s->mouse_sens);
     case IT_MINV: return s->mouse_invert;
-    case IT_PADS: return s->other_pads;
+    case IT_PADS: return s->other_pads - 1;
+    case IT_VOICE: return s->voice;
+#ifdef _WIN32
+    case IT_RENDER: return s->renderer;
+#endif
     }
     return 0;
 }
@@ -154,7 +165,9 @@ static const char *item_text(int i)
     case IT_MOUSE: return MOUSE_AIM[v];
     case IT_MSENS: return CS_SET_SENS_TEXT[v];
     case IT_FULLSCREEN: case IT_VSYNC: case IT_HIRES: case IT_MINV: return OFFON[v];
-    case IT_PADS: return v == 0 ? "Xbox only" : v == 1 ? "Auto" : "All (no check)";
+    case IT_PADS: return v == 0 ? "Auto" : "All (no check)";
+    case IT_VOICE: return CS_SET_VOICE_TEXT[v];
+    case IT_RENDER: return CS_SET_RENDER_TEXT[v];
     }
     return "";
 }
@@ -178,7 +191,9 @@ static void item_set(int i, int v)
     case IT_MOUSE: s->mouse_aim = v; cs_mouse_apply(); break;
     case IT_MSENS: s->mouse_sens = CS_SET_SENS_PCT[v]; cs_mouse_apply(); break;
     case IT_MINV: s->mouse_invert = v; cs_mouse_apply(); break;
-    case IT_PADS: s->other_pads = v; break;      /* read at start (cs_settings_startup): next start */
+    case IT_PADS: s->other_pads = v + 1; break;      /* read at start (cs_settings_startup): next start */
+    case IT_VOICE: s->voice = v; cs_voice_apply(); break;
+    case IT_RENDER: s->renderer = v; break;          /* read at start (cs_render.c) */
     }
     cs_settings_save(s);
     cs_diag_log_video("settings changed");      /* the log says what a report's picture was drawn with */
@@ -203,6 +218,7 @@ void cs_settings_watch(void)
     cs_wide_apply();
     cs_d3d11_settings_changed();
     cs_mouse_apply();
+    cs_voice_apply();
     cs_diag_log_video("settings.ini changed");
 }
 
@@ -306,14 +322,15 @@ static void draw_settings(HDC dc, int cw, int ch)
     for (i = 0; i < IT_COUNT; i++) {
         int right = i >= FIRST_RIGHT, k = right ? i - FIRST_RIGHT : i;
         int x0 = x + csui_px(&f, right ? 500 : 40), x1 = x + csui_px(&f, right ? 920 : 470);
-        int top = y + csui_px(&f, 142 + k * 40);
-        if (i == IT_PADS) {                        /* below the mouse rows, under a heading of its own */
-            top = y + csui_px(&f, 142 + 3 * 40 + 50);
+        int top = y + csui_px(&f, 142 + k * (right ? 40 : 39));
+        if (i == IT_PADS || i == IT_VOICE)         /* below the mouse rows, under a heading of their own */
+            top = y + csui_px(&f, 142 + 3 * 40 + 46 + (i - IT_PADS) * 40);
+        if (i == IT_PADS) {
             SetRect(&sec, x0, top - csui_px(&f, 44), x1, top - csui_px(&f, 12));
-            csui_section(dc, &f, &sec, "Controllers");
+            csui_section(dc, &f, &sec, "Controllers and voice");
         }
         if (i >= IT_CLOSE) {                       /* then the game's two buttons, under theirs */
-            top = y + csui_px(&f, 142 + 3 * 40 + 50 + 40 + 50 + (i - IT_CLOSE) * 50);
+            top = y + csui_px(&f, 142 + 3 * 40 + 46 + 80 + 46 + (i - IT_CLOSE) * 46);
             if (i == IT_CLOSE) {
                 SetRect(&sec, x0, top - csui_px(&f, 44), x1, top - csui_px(&f, 12));
                 csui_section(dc, &f, &sec, "Game");
@@ -328,10 +345,9 @@ static void draw_settings(HDC dc, int cw, int ch)
         s_row[i] = row;
         csui_option(dc, &f, &row, ITEM_LABEL[i], item_text(i), i == s_sel, &s_prev_r[i], &s_next_r[i]);
     }
-    snprintf(hint, sizeof hint, "The arrows or the mouse choose and change; Tab: Controls. Saved as you go, and F1, Esc"
-             " or B closes. Xbox Live plays with a controller in 4:3, so it stays closed while mouse aim or widescreen"
-             " is on. Other controllers (PlayStation, Switch...): Auto sees a Steam Input or DS4Windows pad once; changes apply"
-             " at the next start.");
+    snprintf(hint, sizeof hint, "Arrows or mouse choose and change; Tab: Controls; F1, Esc or B closes. Saved as you go."
+             " Xbox Live is closed while mouse aim or widescreen is on. Controllers: Auto counts a Steam Input or"
+             " DS4Windows pad once. That and Drawn with apply at the next start. Microphone: the talk key is under Controls.");
     SetRect(&note, x + csui_px(&f, 110), y + csui_px(&f, 536), x + csui_px(&f, 850), y + csui_px(&f, 606));
     csui_note(dc, &f, &note, hint, CSUI_CREAM);
     {   /* the page dials, in the window's bottom corners */
@@ -686,6 +702,7 @@ static void keys_changed(void)
 {
     if (!cs_keys_save(&s_keys)) snprintf(s_status, sizeof s_status, "keymap.ini could not be saved.");
     xbox_InputKeyboardReload();
+    cs_voice_apply();                            /* the talk key */
 }
 
 /* The waiting slot gets vk (a key, a mouse button or a wheel notch). */
@@ -897,6 +914,7 @@ static void pad_tick(void)
 static void pad_filter(CsPadState *s)
 {
     static int chord, start_was;
+    cs_bot_pad(s);
     if (!s_active) {
         /* Mouse aim on, outside play (menus, intros): left click is START (it
          * passes the title screen and the prompts), right click B, instead of
@@ -938,5 +956,5 @@ void cs_overlay_live_refused(void)
 void cs_overlay_init(void)
 {
     xbox_FramebufferSetKeyFilter(key_filter);
-    xbox_InputSetPort0Filter(pad_filter);
+    xbox_InputSetPort0Filter((void (*)(XBOX_INPUT_STATE *))pad_filter);
 }

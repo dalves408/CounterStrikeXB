@@ -1,0 +1,36 @@
+From 157bfe581e9e24dc8cb782d64b437b3f94c139f1 Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] kernel: a new thread starts at PASSIVE_LEVEL in its own TIB
+
+xbox_AllocThreadTib copies the main thread's live TIB, and with it KPCR.Irql
+(fs:[0x24]). A thread created while the main thread was at DISPATCH kept that
+level in its TIB. DirectSound's lock reads the byte and takes nothing at
+DISPATCH, so the thread never took the lock; two threads in DirectSoundDoWork
+then linked a work item to itself and the title froze walking the list.
+---
+ src/kernel/xbox_memory_layout.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index 854b547..d4df2ae 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -3993,6 +3993,14 @@ uint32_t xbox_AllocThreadTib(void)
+     *(uint32_t *)TIB_VA(tib + 0x00) = 0xFFFFFFFFu;   /* own SEH chain    */
+     *(uint32_t *)TIB_VA(block)      = thread_data;   /* slot 0           */
+     *(uint32_t *)TIB_VA(tib + 0x04) = block + total; /* fs:[4], see above*/
++    /* KPCR.Irql, fs:[0x24]: a new thread starts at PASSIVE_LEVEL. The copy
++     * took the main thread's level of that instant, so a thread created while
++     * the main thread was at DISPATCH believed it was too. DirectSound's lock
++     * reads this byte and, at DISPATCH, takes nothing; its raise is what would
++     * have corrected the byte, so that thread never took the lock at all. Two
++     * threads then moved one work item at once, the item was left linked to
++     * itself, and the walk of that list never ended. */
++    *(uint8_t *)TIB_VA(tib + 0x24) = 0;
+ 
+     return tib;
+     #undef TIB_VA
+-- 
+2.56.1.windows.1
+

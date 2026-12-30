@@ -1,0 +1,118 @@
+From 8d1e83031113d3940b8c0cff6fd589196006f0a0 Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] usb: a bus address means the storage it was translated from
+
+A physical page number can name RAM or the contiguous window, which is
+separate storage in this runtime. bus_resolve took every number below the
+contiguous high-water mark for the window, so a transfer into a heap buffer
+went to 0x80000000 + its address: Counter-Strike's microphone data. Note what
+MmGetPhysicalAddress and the contiguous allocator named last, and use that.
+---
+ src/kernel/kernel_memory.c      |  5 ++++-
+ src/kernel/xbox_memory_layout.c | 19 +++++++++++++++++++
+ src/kernel/xbox_memory_layout.h |  5 +++++
+ src/usb/ohci.c                  | 13 ++++++++++++-
+ 4 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernel/kernel_memory.c b/src/kernel/kernel_memory.c
+index e66e3de..0b44e97 100644
+--- a/src/kernel/kernel_memory.c
++++ b/src/kernel/kernel_memory.c
+@@ -181,8 +181,11 @@ ULONG_PTR __stdcall xbox_MmGetPhysicalAddress(PVOID BaseAddress)
+      */
+     uint32_t va = (uint32_t)(uintptr_t)BaseAddress;
+     if (va >= XBOX_CONTIG_BASE &&
+-            (uint64_t)va < (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
++            (uint64_t)va < (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE) {
++        xbox_PhysNoteTranslation(va - XBOX_CONTIG_BASE, 1);
+         return (ULONG_PTR)(va - XBOX_CONTIG_BASE);
++    }
++    xbox_PhysNoteTranslation(va, 0);
+     /* The same number can be a window page; record that the title meant RAM
+      * (xbox_PhysNoteRamName says why the APU needs to know). */
+     xbox_PhysNoteRamName(va);
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index 178d9aa..854b547 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -4118,6 +4118,24 @@ void xbox_FreeThreadStack(uint32_t stack_top)
+ #define CONTIG_RESERVED   2u
+ 
+ static uint8_t  g_contig_used[CONTIG_PAGES] = { CONTIG_RESERVED };
++
++/* Which storage a physical page number named last: 0 nothing yet, 1 RAM (the
++ * title asked MmGetPhysicalAddress for an address there), 2 the contiguous
++ * window (it was allocated there, or asked for there). The window is separate
++ * storage in this runtime, so one number can be either, and a bus master is
++ * given only the number. Bytes, read without a lock by the device models. */
++static volatile uint8_t g_phys_last[CONTIG_PAGES];
++
++void xbox_PhysNoteTranslation(uint32_t pa, int window)
++{
++    if (pa / CONTIG_PAGE < CONTIG_PAGES)
++        g_phys_last[pa / CONTIG_PAGE] = window ? 2 : 1;
++}
++
++int xbox_PhysLastTranslation(uint32_t pa)
++{
++    return pa / CONTIG_PAGE < CONTIG_PAGES ? g_phys_last[pa / CONTIG_PAGE] : 0;
++}
+                                                /* 1 = page belongs to a block */
+ static uint32_t g_contig_len[CONTIG_PAGES];    /* pages, at a block's first page */
+ static uint32_t g_contig_pages_in_use;
+@@ -4168,6 +4186,7 @@ static void contig_take(uint32_t first, uint32_t n)
+     uint32_t end = (first + n) * CONTIG_PAGE;
+ 
+     memset(&g_contig_used[first], 1, n);
++    memset((void *)&g_phys_last[first], 2, n);
+     g_contig_len[first] = n;
+     g_contig_pages_in_use += n;
+     if (g_contig_pages_in_use > g_contig_peak_pages)
+diff --git a/src/kernel/xbox_memory_layout.h b/src/kernel/xbox_memory_layout.h
+index da4c155..8a0a6c2 100644
+--- a/src/kernel/xbox_memory_layout.h
++++ b/src/kernel/xbox_memory_layout.h
+@@ -213,6 +213,11 @@ const volatile uint8_t *xbox_ContiguousPageMap(void);
+ /* MmGetPhysicalAddress named this VA; recorded if it is a heap page below
+  * 64 MB (the image and stacks are not recorded). */
+ void xbox_PhysNoteRamName(uint32_t va);
++/* The storage a physical page number named last, for a bus master that is
++ * given only the number: 0 nothing yet, 1 RAM, 2 the contiguous window.
++ * MmGetPhysicalAddress and the contiguous allocator note it. */
++void xbox_PhysNoteTranslation(uint32_t pa, int window);
++int xbox_PhysLastTranslation(uint32_t pa);
+ /* One byte per 4 KB physical page below 64 MB, nonzero while the title holds
+  * a RAM name for a heap page there (see xbox_PhysNoteRamName); cleared when
+  * no live heap block covers the page any more. Read without a lock; a device
+diff --git a/src/usb/ohci.c b/src/usb/ohci.c
+index 5a97daa..64a5e53 100644
+--- a/src/usb/ohci.c
++++ b/src/usb/ohci.c
+@@ -590,11 +590,22 @@ static int guest_ok(uint32_t va, uint32_t bytes)
+  * never hands out contiguous memory that overlaps the image, so an address
+  * inside it is the image. Sending that one to the window delivered the
+  * descriptor where the driver never looked, and it reset the port and asked
+- * again, forever. */
++ * again, forever.
++ *
++ * What the driver's own MmGetPhysicalAddress call named comes before the
++ * high-water mark: that is the storage it wrote. Counter-Strike's voice
++ * library keeps the Communicator's sound in heap blocks (0x0114D190) while
++ * the title holds more than that of contiguous memory, so the mark alone sent
++ * the microphone to 0x8114D190, over whatever the title had there, and the
++ * library heard silence. */
+ static uint32_t bus_resolve(uint32_t addr)
+ {
++    int named;
+     if (addr >= g_xbox_image_lo && addr < g_xbox_image_hi)
+         return addr;
++    named = addr ? xbox_PhysLastTranslation(addr) : 0;
++    if (named)
++        return named == 2 ? OHCI_CONTIG_BASE + addr : addr;
+     if (addr && addr < xbox_ContiguousAllocatedBytes())
+         return OHCI_CONTIG_BASE + addr;
+     return addr;
+-- 
+2.56.1.windows.1
+

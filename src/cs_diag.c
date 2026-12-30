@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <tlhelp32.h>
+#include "cs_gpu.h"
 #include "cs_diag.h"
 #include "cs_settings.h"
 
@@ -185,7 +186,7 @@ static void emit(const char *line, size_t n)
     /* The long per-texture and per-method tables say nothing a report needs and are most of the bytes. So is the
      * toolkit's draw counter (one line per 200 draws, three quarters of a match's log, which then reached the 20 MB
      * cap in about 12 minutes); a stalled picture is a [FREEZE] report, with every thread's stack. */
-    if (starts(line, n, "  [TEXUSE]") || starts(line, n, "  [GPU]   0x") || starts(line, n, "  [GPU] draw #"))
+    if (starts(line, n, "  [TEXUSE]") || (starts(line, n, "  [GPU]   0x") && !getenv("RECOMP_PB_UNHANDLED_ALL")) || starts(line, n, "  [GPU] draw #"))
         return;
     m = scrub(line, n, clean, sizeof clean);
     if (s_orig && !WriteFile(s_orig, clean, (DWORD)m, &w, NULL))
@@ -378,7 +379,7 @@ void cs_diag_build_line(void)
     dev.cb = sizeof dev;
     /* Every GPU, the one driving the main screen marked: on a laptop that is the
      * integrated one even when the game renders on the discrete one (the
-     * [CS-D3D11] "back end up on" line names the GPU the game uses). */
+     * [CS-VK] or [CS-D3D11] "back end up on" line names the GPU the game uses). */
     {
         char primary[128] = "";
         for (i = 0; EnumDisplayDevicesA(NULL, i, &dev, 0); i++)
@@ -512,6 +513,11 @@ static void freeze_report(unsigned secs, unsigned frames, int verbose)
          (unsigned long)((GetTickCount64() - s_t0) / 1000));
     cs_diag_build_line();
     video_line("at the freeze");
+    {
+        char g[600];
+        cs_gpu_state(g, sizeof g);
+        putf("[FREEZE] graphics: %s\n", g);
+    }
     dump_threads();
     (void)verbose;
     put("[FREEZE] end of report\n");
@@ -551,8 +557,47 @@ static DWORD WINAPI watch_thread(LPVOID p)
     }
 }
 
+#ifdef CS_TEST_BOT
+/* Test builds, RECOMP_CS_HITCH=<ms>: where the game's main thread was, every 5 ms, in each frame that took longer. */
+static DWORD s_main_tid;
+static DWORD WINAPI hitch_thread(LPVOID p)
+{
+    static DWORD64 pcs[256][24];
+    static int depth[256];
+    unsigned last = 0, n = 0, reports = 0, limit = (unsigned)(uintptr_t)p, i;
+    ULONGLONG t = GetTickCount64();
+    HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, s_main_tid);
+    timeBeginPeriod(1);
+    while (th && reports < 6) {
+        unsigned now = cs_d3d11_frames(), ms;
+        CONTEXT ctx;
+        ms = (unsigned)(GetTickCount64() - t);
+        if (now != last) {
+            if (now > 200 && ms >= limit && n) {
+                reports++;
+                putf("[HITCH] frame %u took %u ms, %u samples\n", last, ms, n);
+                for (i = 0; i < n; i++) put_stack("[HITCH]", i, pcs[i], depth[i]);
+            }
+            last = now; n = 0; t = GetTickCount64();
+        }
+        if (n < 256 && SuspendThread(th) != (DWORD)-1) {
+            memset(&ctx, 0, sizeof ctx);
+            ctx.ContextFlags = CONTEXT_FULL;
+            depth[n] = GetThreadContext(th, &ctx) ? unwind(&ctx, pcs[n], 24) : 0;
+            ResumeThread(th);
+            n++;
+        }
+        Sleep(5);
+    }
+    return 0;
+}
+#endif
+
 void cs_diag_start(unsigned freeze_secs, int verbose)
 {
+#ifdef CS_TEST_BOT
+    { const char *e = getenv("RECOMP_CS_HITCH"); s_main_tid = GetCurrentThreadId(); if (e && atoi(e) > 0) CloseHandle(CreateThread(NULL, 0, hitch_thread, (LPVOID)(uintptr_t)atoi(e), 0, NULL)); }
+#endif
     s_t0 = GetTickCount64();
     if (!freeze_secs) return;
     s_freeze_secs = freeze_secs;

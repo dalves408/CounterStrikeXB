@@ -19,18 +19,23 @@
 
 #define CSK_SLOTS 3                     /* keys per action shown and saved */
 
+/* Push to talk is not an Xbox control: the microphone's key (cs_voice.c), kept
+ * in the same table after them and in keymap.ini as [voice] talk. */
+#define CSK_TALK INPUT_CONTROL_COUNT
+#define CSK_CONTROLS (INPUT_CONTROL_COUNT + 1)
+
 typedef struct {
-    int vk[INPUT_CONTROL_COUNT][CSK_SLOTS];   /* 0: none */
+    int vk[CSK_CONTROLS][CSK_SLOTS];   /* 0: none */
 } CsKeyMap;
 
 typedef struct {
-    int control;                        /* InputControl */
+    int control;                        /* InputControl, or CSK_TALK */
     const char *label;                  /* what it does, as the manual names it */
     const char *section;                /* non-NULL: a heading before this row */
 } CsKeyAction;
 
 extern const CsKeyAction cs_key_actions[];
-extern const int cs_key_action_count;    /* INPUT_CONTROL_COUNT: every control, once */
+extern const int cs_key_action_count;    /* CSK_CONTROLS: every control, once */
 
 void cs_keys_defaults(CsKeyMap *m);
 /* keymap.ini, or the defaults where it says nothing; 1 if the file was read. */

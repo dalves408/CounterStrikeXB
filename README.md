@@ -5,8 +5,8 @@
 
 A static recompilation of the original Xbox **Counter-Strike** (2003) into a native Windows x64 program, built on the
 [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) toolkit. The game's own code is translated to C and runs
-natively, with the Xbox's kernel, GPU, audio, USB and network hardware modelled around it, and a Direct3D 11
-renderer drawing it at up to 5x the original resolution (4K).
+natively, with the Xbox's kernel, GPU, audio, USB and network hardware modelled around it, and a Vulkan
+renderer (or Direct3D 11) drawing it at up to 5x the original resolution (4K).
 
 **No game data is included.** You need your own legally dumped copy of the disc (*Counter-Strike (USA)*).
 
@@ -14,7 +14,7 @@ renderer drawing it at up to 5x the original resolution (4K).
 
 - **The whole game:** training, single player with bots, every map, at 60 FPS (72 on 144 Hz and FreeSync/G-Sync
   monitors).
-- **Direct3D 11 renderer:** render scale from 1x (480p) to 5x (4K), MSAA up to 8x, anisotropic filtering up
+- **Vulkan renderer, with Direct3D 11 to fall back on:** render scale from 1x (480p) to 5x (4K), MSAA up to 8x, anisotropic filtering up
   to 16x, VSync, a frame-rate cap of 30, 60 or 72, fullscreen. True widescreen in your screen's shape (16:9,
   16:10, up to 21:9) with the HUD kept in shape, or 4:3. Picks the fast GPU on laptops with two.
 - **Optional hi-res texture pack:** 5,362 recreated 4x textures (BC7), loaded in the background as they appear.
@@ -27,8 +27,10 @@ renderer drawing it at up to 5x the original resolution (4K).
 - **Office and Inferno,** the two downloadable maps, unlocked from the disc.
 - **Settings that apply as you play:** F1 in the game (keyboard, mouse or pad), `config.exe`, or RecompLauncher,
   drawn in the look of the game's manual.
-- **Controller, keyboard and mouse:** Xbox pads through XInput; PlayStation 4/5, Switch Pro and other pads through
+- **Controller, keyboard and mouse:** Xbox, PlayStation 4/5, Switch Pro and other pads through
   SDL3, with rumble, found by themselves; the PC game's keys by default, every one remappable in the game; mouse aim.
+- **Voice chat** in system link and Xbox Live matches with your PC's microphone, as with the Xbox Live Communicator:
+  always on or push to talk, and off until you turn it on.
 - **Logs and problem reports** that RecompLauncher and `config.exe` can attach to a report.
 
 ## Install
@@ -75,19 +77,20 @@ The keys are the PC game's where the Xbox game has the same action:
 | Tab | Scores |
 | Z, X, C, V (or the arrows) | Radio: Follow me, Hold position, Report in, Taking fire |
 | I J K L | Look (without mouse aim) |
+| T | Push to talk, when the microphone is set to it |
 
 Flashlight, night vision and chat have no key: the Xbox game has no such action. Change any key in the F1 menu's
 **Controls** tab or in `config.exe`: click a key (or Enter), then press the new key, mouse button or wheel. Each action
 takes up to three keys; a key does one thing, so giving it to another action moves it. Changes made in the F1 menu
 work at once. A key map made by an earlier version is kept; Reset to defaults brings in these keys.
 
-Controllers need no setup. Xbox controllers are read through XInput; PlayStation 4 and 5, Switch Pro, 8BitDo and
-other controllers through [SDL3](https://libsdl.org) (`SDL3.dll` in the game folder), with their buttons in the
+Controllers need no setup. Xbox, PlayStation 4 and 5, Switch Pro, 8BitDo and other controllers are read
+through [SDL3](https://libsdl.org) (`SDL3.dll` in the game folder), with their buttons in the
 Xbox places (Cross = A, Circle = B, Square = X, Triangle = Y, Options = START, Share/Create or the touchpad = BACK,
 L1/R1 = White/Black) and rumble. Each takes the first free controller port. If Steam Input or DS4Windows also turns
 your pad into an Xbox one, the game notices (its presses show up on that Xbox pad too) and uses it once, as the Xbox
-pad with your Steam or DS4Windows layout. **Other controllers** in the settings is Auto by default; Xbox only and All
-(no check) are there too (`[input] other_controllers` 1, 0, 2 in `settings.ini`), applied at the next start.
+pad with your Steam or DS4Windows layout. **Controllers** in the settings is Auto by default; All (no check)
+is there too (`[input] other_controllers` 1 or 2 in `settings.ini`), applied at the next start.
 
 **Mouse aim** (off by default; F1 or `config.exe`): the mouse turns the view directly, as in the PC game, at
 Half-Life's default speed times the sensitivity you pick (0.5x to 3x), optionally inverted. In a match the mouse
@@ -97,6 +100,12 @@ mouse aim is on the pointer stays hidden in the middle of the picture; F9 frees 
 **Widescreen** (F1 or `config.exe`) takes the shape of the screen the game is on, 16:9, 16:10 or up to 21:9, and shows
 more of the world at the sides, keeping the vertical view. The HUD keeps its shape (the radar at the left edge, the
 bottom row with its 4:3 spacing), and the menus stay 4:3 in the middle. The window opens in that shape too.
+
+**Voice chat** (Microphone in F1 or `config.exe`; off by default) works in system link and Xbox Live matches, as with the
+Xbox's headset, with Windows' default microphone. Always on sends your voice whenever you speak, and Push to talk only
+while its key (T, or the one you choose under Controls) is held. While it is Off the microphone is not opened, and you
+still hear the others, through the game's own sound. A PC has no echo removal, so with loud speakers use push to talk
+or headphones. The controllers' buttons are all taken by the game, so push to talk is a keyboard key.
 
 **Xbox Live stays controller only and 4:3**, because it is shared with players on Xboxes and xemu: while mouse aim or
 widescreen is on, choosing Xbox Live does not open it. A notice says why and turns them off with one button (Off),
@@ -128,6 +137,7 @@ these as you play, saving them as you go:
 | Hi-res textures | on / off (when the pack is installed) |
 | Mouse aim, Sensitivity, Invert | see above |
 | Other controllers | Auto (default), Xbox only, All |
+| Microphone | Off (default), Always on, Push to talk |
 
 72 FPS is the game's own limit, as on the PC version of the time. It is offered only where it looks smooth: on a
 144 Hz monitor (two refreshes per frame) or one with FreeSync/G-Sync Compatible; on other monitors 60 is the top,
@@ -283,7 +293,7 @@ checks every file. `python scripts\index_texture_pack.py <asset-root>` builds a 
 
 ## How it is put together
 
-- `src/` - Counter-Strike's host code: entry point and settings, the Direct3D 11 renderer, the texture pack,
+- `src/` - Counter-Strike's host code: entry point and settings, the Vulkan and Direct3D 11 renderers, the texture pack,
   the F1/Esc menus, relaunch handling, the downloadable maps, Xbox Live account recovery, logs.
 - `config/` - `config.exe`, the settings and controls program.
 - `insignia/` - `insignia_setup.exe`.
@@ -302,7 +312,7 @@ CounterStrikeXB is under the [PolyForm Strict License 1.0.0](LICENSE): you may r
 personal, noncommercial use, but not change it or share copies, changed or not. Get the game from this project's
 [releases](https://github.com/dalves408/CounterStrikeXB/releases). The toolkit patches in `patches/xboxrecomp/` stay
 under the toolkit's MIT License. `SDL3.dll`, shipped beside the game, is SDL's own build under its zlib License
-(`SDL3-LICENSE.txt`).
+(`SDL3-LICENSE.txt`). The Vulkan renderer builds in volk, the Vulkan headers and glslang (`Vulkan-LICENSES.txt`).
 
 **Why:** the game signs in to Xbox Live through Insignia, a community-run service shared with players on real
 consoles. Keeping modified builds off it protects everyone there from cheating. Bug reports and suggestions are

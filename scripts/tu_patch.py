@@ -18,7 +18,8 @@ Format (little-endian): "CSTU", u32 version 1, u32 block size, u32 source size,
 32-byte source SHA-256, u32 target size, 32-byte target SHA-256, u32 packed
 size, then the packed payload (Windows Compression API, LZMS): one i32 source
 offset per target block (-1: none), then one byte per target byte, the
-difference from the source byte at that offset (mod 256).
+difference from the source byte at that offset (mod 256). Version 2 is the same
+with a zlib payload, for port/src/firstrun_posix.c.
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ import argparse
 import ctypes
 import hashlib
 import struct
+import zlib
 from ctypes import wintypes
 from pathlib import Path
 
@@ -76,7 +78,7 @@ def unpack(data: bytes, size: int) -> bytes:
     return out.raw
 
 
-def make(src: bytes, dst: bytes) -> bytes:
+def make(src: bytes, dst: bytes, use_zlib: bool = False) -> bytes:
     """Per target block, the source offset whose bytes differ least (the
     previous block's offset carried on, or one found through an index of
     8-byte grams), then the byte differences. Most blocks are the same code
@@ -118,8 +120,8 @@ def make(src: bytes, dst: bytes) -> bytes:
             prev += BLOCK
             diff[t:t + len(blk)] = blk
     payload = struct.pack('<%di' % nblk, *offs) + bytes(diff)
-    packed = pack(payload)
-    head = MAGIC + struct.pack('<III', 1, BLOCK, len(src)) + hashlib.sha256(src).digest() + \
+    packed = zlib.compress(payload, 9) if use_zlib else pack(payload)
+    head = MAGIC + struct.pack('<III', 2 if use_zlib else 1, BLOCK, len(src)) + hashlib.sha256(src).digest() + \
         struct.pack('<I', len(dst)) + hashlib.sha256(dst).digest() + struct.pack('<I', len(packed))
     return head + packed
 
@@ -132,10 +134,10 @@ def apply(patch: bytes, src: bytes) -> bytes:
     dsize, = struct.unpack_from('<I', patch, 48)
     dsha = patch[52:84]
     plen, = struct.unpack_from('<I', patch, 84)
-    if ver != 1 or len(src) != ssize or hashlib.sha256(src).digest() != ssha:
+    if ver not in (1, 2) or len(src) != ssize or hashlib.sha256(src).digest() != ssha:
         raise ValueError('source is not the disc default.xbe this patch is for')
     nblk = (dsize + block - 1) // block
-    payload = unpack(patch[88:88 + plen], nblk * 4 + dsize)
+    payload = zlib.decompress(patch[88:88 + plen]) if ver == 2 else unpack(patch[88:88 + plen], nblk * 4 + dsize)
     offs = struct.unpack_from('<%di' % nblk, payload, 0)
     diff = payload[nblk * 4:]
     out = bytearray(dsize)
@@ -155,11 +157,12 @@ def main():
     ap.add_argument('--out', type=Path, default=ROOT / 'installer' / 'Output' / 'cs_tu.xbepatch')
     ap.add_argument('--patch', type=Path, default=ROOT / 'installer' / 'Output' / 'cs_tu.xbepatch')
     ap.add_argument('--dir', type=Path, default=ROOT / 'game_files')
+    ap.add_argument('--zlib', action='store_true', help='pack for Linux and Android (version 2: zlib, not LZMS)')
     a = ap.parse_args()
     if a.cmd == 'make':
         src = (a.dir / 'default.disc.xbe').read_bytes()
         dst = (a.dir / 'default.xbe').read_bytes()
-        p = make(src, dst)
+        p = make(src, dst, a.zlib)
         if apply(p, src) != dst:
             raise SystemExit('round trip failed')
         a.out.parent.mkdir(parents=True, exist_ok=True)

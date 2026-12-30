@@ -34,6 +34,11 @@
 
 static int hmac_sha1(const uint8_t *key, ULONG klen, const uint8_t *data, ULONG n, uint8_t out[20])
 {
+#ifndef _WIN32
+    extern void xbox_XcHMAC(const uint8_t *, ULONG, const uint8_t *, ULONG, const uint8_t *, ULONG, uint8_t *);   /* toolkit kernel_crypto.c */
+    xbox_XcHMAC(key, klen, data, n, NULL, 0, out);
+    return 1;
+#else
     BCRYPT_ALG_HANDLE alg;
     NTSTATUS st;
     if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG))
@@ -41,6 +46,7 @@ static int hmac_sha1(const uint8_t *key, ULONG klen, const uint8_t *data, ULONG 
     st = BCryptHash(alg, (PUCHAR)key, klen, (PUCHAR)data, n, out, 20);
     BCryptCloseAlgorithmProvider(alg, 0);
     return st == 0;
+#endif
 }
 
 static uint32_t rd32le(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }

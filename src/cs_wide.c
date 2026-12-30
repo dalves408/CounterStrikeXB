@@ -60,6 +60,35 @@ void cs_wide_apply(void)
 float cs_wide_factor(void) { return s_factor; }
 float cs_wide_aspect(void) { return s_factor * (4.0f / 3.0f); }
 
+/* Where a 2D piece of the match's screen goes on a wider one: -1 the left edge, 1 the right, 0 the middle. Only what sits
+ * at an edge moves there (the radar and icons end before 170; money and pickups start after 460), and only when nothing
+ * drawn with its texture on its row reached the middle in the last frame: the buy wheel and the team menu are drawn piece
+ * by piece over the 3D view, and must stay in one piece. x in the game's 640, top 0..1; one thread. */
+int cs_wide_anchor(unsigned frame, float lo, float hi, float top, uint32_t tex)
+{
+    enum { N = 128 };
+    static struct { uint32_t tex; int row; float lo, hi; } had[2][N];
+    static int n[2];
+    static unsigned at;
+    int row = (int)(top * 240.0f), i, cur, old, side = hi <= 170.0f ? -1 : lo >= 460.0f ? 1 : 0;
+    if (frame != at) {
+        if (frame != at + 1) n[at & 1] = 0;      /* a frame without 2D: nothing to go by */
+        n[frame & 1] = 0;
+        at = frame;
+    }
+    cur = (int)(frame & 1); old = !cur;
+    for (i = 0; i < n[cur]; i++)
+        if (had[cur][i].tex == tex && had[cur][i].row == row) break;
+    if (i < n[cur]) {
+        if (lo < had[cur][i].lo) had[cur][i].lo = lo;
+        if (hi > had[cur][i].hi) had[cur][i].hi = hi;
+    } else if (i < N) { had[cur][i].tex = tex; had[cur][i].row = row; had[cur][i].lo = lo; had[cur][i].hi = hi; n[cur]++; }
+    if (side)
+        for (i = 0; i < n[old]; i++)
+            if (had[old][i].tex == tex && abs(had[old][i].row - row) <= 1 && (side < 0 ? had[old][i].hi > 256.0f : had[old][i].lo < 384.0f)) return 0;
+    return side;
+}
+
 void cs_wide_init(void)
 {
     cs_wide_apply();

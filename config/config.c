@@ -24,12 +24,12 @@
 #include "cs_ui.h"
 
 /* ---- the Video tab: the F1 menu's settings ------------------------------------------------- */
-enum { V_SCALE, V_FULLSCREEN, V_STRETCH, V_WIDE, V_VSYNC, V_RATE, V_MSAA, V_ANISO, V_HIRES,
-       V_MOUSE, V_MSENS, V_MINV, V_PADS, V_COUNT };
+enum { V_SCALE, V_FULLSCREEN, V_STRETCH, V_WIDE, V_VSYNC, V_RATE, V_MSAA, V_ANISO, V_HIRES, V_RENDER,
+       V_MOUSE, V_MSENS, V_MINV, V_PADS, V_VOICE, V_COUNT };
 #define V_FIRST_RIGHT V_MOUSE
 static const char *const V_LABEL[V_COUNT] = {
     "Render scale", "Fullscreen", "Stretch image", "Widescreen", "VSync", "Frame rate cap", "Anti-aliasing",
-    "Anisotropic filtering", "Hi-res textures", "Mouse aim", "Sensitivity", "Invert", "Other controllers" };
+    "Anisotropic filtering", "Hi-res textures", "Drawn with", "Mouse aim", "Sensitivity", "Invert", "Controllers", "Microphone" };
 static const char *const T_OFFON[2] = { "Off", "On" };
 
 static CsSettings s_set;
@@ -50,7 +50,8 @@ static int v_count(int i)
     case V_MSAA: return CS_SET_MSAAS;
     case V_ANISO: return CS_SET_ANISOS;
     case V_MSENS: return CS_SET_SENSES;
-    case V_PADS: return 3;
+    case V_PADS: return 2;
+    case V_VOICE: return 3;
     }
     return 2;
 }
@@ -70,7 +71,9 @@ static int v_get(int i)
     case V_MOUSE: return s_set.mouse_aim;
     case V_MSENS: return cs_settings_index(CS_SET_SENS_PCT, CS_SET_SENSES, s_set.mouse_sens);
     case V_MINV: return s_set.mouse_invert;
-    case V_PADS: return s_set.other_pads;
+    case V_PADS: return s_set.other_pads - 1;
+    case V_VOICE: return s_set.voice;
+    case V_RENDER: return s_set.renderer;
     }
     return 0;
 }
@@ -93,7 +96,9 @@ static const char *v_text(int i)
         snprintf(buf, sizeof buf, "On (%s)", cs_settings_aspect_name(a));
         return buf;
     }
-    case V_PADS: return v == 0 ? "Xbox only" : v == 1 ? "Auto" : "All (no check)";
+    case V_PADS: return v == 0 ? "Auto" : "All (no check)";
+    case V_VOICE: return CS_SET_VOICE_TEXT[v];
+    case V_RENDER: return CS_SET_RENDER_TEXT[v];
     }
     return T_OFFON[v];
 }
@@ -113,7 +118,9 @@ static void v_set(int i, int v)
     case V_MOUSE: s_set.mouse_aim = v; break;
     case V_MSENS: s_set.mouse_sens = CS_SET_SENS_PCT[v]; break;
     case V_MINV: s_set.mouse_invert = v; break;
-    case V_PADS: s_set.other_pads = v; break;
+    case V_PADS: s_set.other_pads = v + 1; break;
+    case V_VOICE: s_set.voice = v; break;
+    case V_RENDER: s_set.renderer = v; break;
     }
 }
 
@@ -132,12 +139,16 @@ static const char *v_help(int i)
     case V_MSAA: return "Anti-aliasing smooths jagged edges; it costs some graphics card time.";
     case V_ANISO: return "Anisotropic filtering keeps distant textures sharp; it costs little.";
     case V_HIRES: return "Hi-res textures: the downloadable texture pack, when it is installed.";
+    case V_RENDER: return "Drawn with: Vulkan or Direct3D 11. If one gives trouble with your graphics card, try the other. "
+                          "Applies the next time the game starts.";
     case V_MOUSE: return "Mouse aim: the mouse turns the view and its buttons are keys (Controls tab). Not on Xbox Live, "
                          "which is controller only.";
     case V_MSENS: return "Sensitivity of mouse aim.";
     case V_MINV: return "Invert: moving the mouse forward looks down.";
-    case V_PADS: return "Other controllers (PlayStation, Switch Pro, 8BitDo...). Auto: a pad Steam Input or DS4Windows also "
-                        "shows as an Xbox one counts once. Xbox only, or All without that check.";
+    case V_PADS: return "Controllers (Xbox, PlayStation, Switch Pro, 8BitDo...). Auto: a pad Steam Input or DS4Windows also "
+                        "shows as an Xbox one counts once. All: without that check.";
+    case V_VOICE: return "Microphone: voice chat in system link and Xbox Live matches, with Windows' default microphone. "
+                         "Push to talk uses its key in the Controls tab. You hear the others either way.";
     }
     return "";
 }
@@ -154,7 +165,7 @@ static int s_page, s_sel, s_col, s_listen, s_dirty;
 static char s_status[300];
 /* Where the last paint put things, for the mouse. */
 static RECT s_tab_r[2], s_row_r[V_COUNT], s_prev_r[V_COUNT], s_next_r[V_COUNT], s_btn_r[B_COUNT];
-static RECT s_slot_r[INPUT_CONTROL_COUNT][CSK_SLOTS];
+static RECT s_slot_r[CSK_CONTROLS][CSK_SLOTS];
 
 /* Rows of the page: the settings or the actions, then the buttons' row. */
 static int page_rows(void) { return s_page == PAGE_VIDEO ? V_COUNT : cs_key_action_count; }
@@ -196,11 +207,11 @@ static void paint(HDC dc, int w, int h)
         for (i = 0; i < V_COUNT; i++) {
             int right = i >= V_FIRST_RIGHT, kk = right ? i - V_FIRST_RIGHT : i;
             int x0 = x + csui_px(&f, right ? 500 : 40), x1 = x + csui_px(&f, right ? 920 : 470);
-            int top = y + csui_px(&f, 134 + kk * 40);
+            int top = y + csui_px(&f, 134 + kk * (right ? 40 : 37));
+            if (i >= V_PADS) top = y + csui_px(&f, 134 + 3 * 40 + 50 + (i - V_PADS) * 40);
             if (i == V_PADS) {
-                top = y + csui_px(&f, 134 + 3 * 40 + 50);
                 SetRect(&sec, x0, top - csui_px(&f, 42), x1, top - csui_px(&f, 12));
-                csui_section(dc, &f, &sec, "Controllers");
+                csui_section(dc, &f, &sec, "Controllers and voice");
             }
             SetRect(&row, x0, top, x1, top + csui_px(&f, 34));
             s_row_r[i] = row;

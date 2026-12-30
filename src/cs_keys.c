@@ -34,6 +34,7 @@ const CsKeyAction cs_key_actions[] = {
     { INPUT_DPAD_DOWN,     "Radio: Hold position",       NULL },
     { INPUT_DPAD_LEFT,     "Radio: Report in",           NULL },
     { INPUT_DPAD_RIGHT,    "Radio: Taking fire",         NULL },
+    { CSK_TALK,            "Push to talk",               NULL },
 };
 const int cs_key_action_count = (int)(sizeof cs_key_actions / sizeof cs_key_actions[0]);
 
@@ -74,6 +75,7 @@ void cs_keys_defaults(CsKeyMap *m)
         { INPUT_DPAD_DOWN,     { 0x28, 'X' } },
         { INPUT_DPAD_LEFT,     { 0x25, 'C' } },
         { INPUT_DPAD_RIGHT,    { 0x27, 'V' } },
+        { CSK_TALK,            { 'T' } },                     /* the PC's K looks down here */
     };
     size_t i;
     memset(m, 0, sizeof *m);
@@ -85,27 +87,34 @@ int cs_keys_load(CsKeyMap *m)
 {
     char path[260], line[512];
     FILE *f;
-    int in_keys = 0;
+    int in_keys = 0, talk_read = 0, c, s;
     cs_keys_defaults(m);
     if (!cs_settings_path("keymap.ini", path, sizeof path, 0) || !(f = fopen(path, "r"))) return 0;
     while (fgets(line, sizeof line, f)) {
         char *p = line, *eq, *e;
         InputBindings b;
-        int c, s;
+        int i;
         while (*p == ' ' || *p == '\t') p++;
         for (e = p + strlen(p); e > p && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t'); e--) ;
         *e = 0;
-        if (*p == '[') { in_keys = !strncmp(p, "[keys]", 6); continue; }
+        if (*p == '[') { in_keys = !strncmp(p, "[keys]", 6) ? 1 : !strncmp(p, "[voice]", 7) ? 2 : 0; continue; }
         if (!in_keys || !(eq = strchr(p, '='))) continue;
         for (e = eq; e > p && (e[-1] == ' ' || e[-1] == '\t'); e--) ;
         *e = 0;
-        if ((c = xbox_InputMap_ControlFromName(p)) < 0) continue;
+        if (in_keys == 2 ? strcmp(p, "talk") != 0 : (c = xbox_InputMap_ControlFromName(p)) < 0) continue;
+        if (in_keys == 2) c = 0;                     /* any control will do to read a list of keys */
         for (p = eq + 1; *p == ' ' || *p == '\t'; p++) ;
         memset(&b, 0, sizeof b);
         xbox_InputMap_BindingsParse(&b, c, p);       /* the toolkit's own reading */
-        for (s = 0; s < CSK_SLOTS; s++) m->vk[c][s] = s < b.count[c] ? b.key[c][s] : 0;
+        i = in_keys == 2 ? CSK_TALK : c;
+        if (in_keys == 2) talk_read = 1;
+        for (s = 0; s < CSK_SLOTS; s++) m->vk[i][s] = s < b.count[c] ? b.key[c][s] : 0;
     }
     fclose(f);
+    if (!talk_read)                                  /* a file from before voice chat may use the key already */
+        for (c = 0; c < INPUT_CONTROL_COUNT; c++)
+            for (s = 0; s < CSK_SLOTS; s++)
+                if (m->vk[c][s] && m->vk[c][s] == m->vk[CSK_TALK][0]) m->vk[CSK_TALK][0] = 0;
     return 1;
 }
 
@@ -116,9 +125,10 @@ int cs_keys_save(const CsKeyMap *m)
     int c, s;
     if (!cs_settings_path("keymap.ini", path, sizeof path, 1) || !(f = fopen(path, "w"))) return 0;
     fprintf(f, "; Counter-Strike keyboard and mouse (F1 menu, config.exe). One line per Xbox control.\n[keys]\n");
-    for (c = 0; c < INPUT_CONTROL_COUNT; c++) {
+    for (c = 0; c < CSK_CONTROLS; c++) {
         int any = 0;
-        fprintf(f, "%s = ", xbox_InputMap_ControlName(c));
+        if (c == CSK_TALK) fprintf(f, "[voice]\n");
+        fprintf(f, "%s = ", c == CSK_TALK ? "talk" : xbox_InputMap_ControlName(c));
         for (s = 0; s < CSK_SLOTS; s++) {
             const char *n = m->vk[c][s] ? xbox_InputMap_KeyName(m->vk[c][s]) : NULL;
             if (!n) continue;
@@ -172,7 +182,7 @@ int cs_keys_reserved(int vk)
 int cs_keys_assign(CsKeyMap *m, int control, int slot, int vk)
 {
     int c, s, from = -1;
-    for (c = 0; c < INPUT_CONTROL_COUNT; c++)
+    for (c = 0; c < CSK_CONTROLS; c++)
         for (s = 0; s < CSK_SLOTS; s++)
             if (m->vk[c][s] == vk && !(c == control && s == slot)) { m->vk[c][s] = 0; from = c; }
     m->vk[control][slot] = vk;

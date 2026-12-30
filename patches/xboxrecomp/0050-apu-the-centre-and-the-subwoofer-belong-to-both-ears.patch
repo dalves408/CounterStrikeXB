@@ -1,0 +1,43 @@
+From 8b5d520f58fafa6cdac97c1427ef9f6118c21988 Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] apu: the centre and the subwoofer belong to both ears
+
+The stereo mixdown sent even bins left and odd bins right, so a sound played
+from the centre speaker alone (Counter-Strike's voice chat) came out of the
+left ear only.
+---
+ src/apu/apu_dsp.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/apu/apu_dsp.c b/src/apu/apu_dsp.c
+index bd36f2a..ab48330 100644
+--- a/src/apu/apu_dsp.c
++++ b/src/apu/apu_dsp.c
+@@ -276,13 +276,21 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
+              * Even bins left, odd bins right, which preserves the stereo
+              * pairing the guest set up -- bins 6/7 and 8/9 arrive with matched
+              * counts. This is not what a real EP does; it is the cheapest
+-             * mixdown that stops discarding audio. */
++             * mixdown that stops discarding audio.
++             *
++             * Bins 2 and 3 are not a pair but one speaker each, the centre
++             * and the subwoofer: both ears, 3 dB down, as a stereo downmix
++             * does. Counter-Strike plays the other players' voices from the
++             * centre alone, and they came out of the left ear only. */
+             float left, right;
+             if (mcpx_apu_mixdown_all()) {
+                 left = 0.0f;
+                 right = 0.0f;
+                 for (int b = 0; b < NUM_MIXBINS; ++b) {
+-                    if (b & 1) right += mixbins[b][i];
++                    if (b == 2 || b == 3) {
++                        left  += mixbins[b][i] * 0.70710678f;
++                        right += mixbins[b][i] * 0.70710678f;
++                    } else if (b & 1) right += mixbins[b][i];
+                     else       left  += mixbins[b][i];
+                 }
+             } else {
+-- 
+2.56.1.windows.1
+
