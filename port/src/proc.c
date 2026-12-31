@@ -52,7 +52,11 @@ static int zombie_or_gone(pid_t pid)
     snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
     if (!(f = (fopen)(p, "r"))) return 0;         /* there, but hidden (Android's player builds) */
     n = fread(b, 1, sizeof b - 1, f); fclose(f); b[n] = 0;
-    return (q = strrchr(b, ')')) != NULL && q[1] && q[2] == 'Z';
+    if (!(q = strrchr(b, ')')) || !q[1] || q[2] != 'Z') return 0;
+    {   /* its first thread is over; the others may still hold its files and sockets */
+        int threads = 0;
+        return sscanf(q + 3, "%*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %d", &threads) != 1 || threads <= 1;
+    }
 }
 static void *reaper(void *u)
 {

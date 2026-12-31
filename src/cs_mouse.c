@@ -133,12 +133,20 @@ int cs_mouse_ui_refuse(void)
     return 1;
 }
 
+int cs_mouse_in_play(void)
+{
+    return cs_launch_match() && GetTickCount() - (DWORD)s_play_tick < 300;
+}
+
+/* The game's own word for it: its menu code sets and clears this byte as menus open and close (sub_ in recomp_0012.c). */
+int cs_mouse_in_menu(void) { return MEM8(0x385430) != 0; }
+
 int cs_mouse_menu_clicks(void)
 {
     int r = 0;
     if (!g_cs_settings.mouse_aim || cs_launch_xbox_live_match())
         return 0;
-    if (cs_launch_match() && GetTickCount() - (DWORD)s_play_tick < 300)
+    if (cs_mouse_in_play())
         return 0;
     if (xbox_FramebufferKeyDown(0x01)) r |= 1;     /* VK_LBUTTON */
     if (xbox_FramebufferKeyDown(0x02)) r |= 2;     /* VK_RBUTTON */

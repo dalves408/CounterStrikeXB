@@ -1,0 +1,539 @@
+From 2fcdce0324f1a20dd8dd569444e439d0e9a5522b Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] android: registers in a TLS slot, on-screen pads, the app put
+ away, rest when idle
+
+---
+ src/apu/apu_core.c               |  2 ++
+ src/input/sdl3_pads.c            | 17 ++++++++---
+ src/input/sdl3_pads.h            |  3 ++
+ src/kernel/kernel_bridge.c       |  9 ++++++
+ src/kernel/kernel_hal.c          |  6 ++++
+ src/kernel/kernel_rtl.c          |  2 ++
+ src/kernel/recomp_trace.c        |  2 ++
+ src/kernel/xbox_memory_layout.c  | 51 ++++++++++++++++++++++++++++++++
+ src/kernel/xbox_memory_layout.h  |  2 ++
+ src/platform/win32_compat.c      |  5 ++++
+ src/usb/ohci.c                   |  2 +-
+ src/usb/usb_xblc.c               | 24 +++++++++++++--
+ templates/runtime/recomp_types.h | 20 +++++++++++++
+ 13 files changed, 137 insertions(+), 8 deletions(-)
+
+diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
+index a6a3657..c0d50e6 100644
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -237,8 +237,10 @@ extern void xbox_IrqNoteUngated(int line);
+ #else
+ #  define APU_TLS __thread
+ #endif
++#ifndef RECOMP_REGS_SLOT
+ extern APU_TLS uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi;
+ extern APU_TLS uint32_t g_fs_base;
++#endif
+ 
+ /* Call the connected service routine while the line is up, from the frame
+  * thread, the way the OHCI model delivers USB interrupts (ohci_call_isr):
+diff --git a/src/input/sdl3_pads.c b/src/input/sdl3_pads.c
+index 45cbb2d..4ed0edb 100644
+--- a/src/input/sdl3_pads.c
++++ b/src/input/sdl3_pads.c
+@@ -340,14 +340,23 @@ static Pad *pad_on(DWORD port)
+     return NULL;
+ }
+ 
++int (*xbox_pad_touch)(XINPUT_GAMEPAD *g, int there);
++
+ int sdl3pads_get(DWORD port, XINPUT_STATE *out)
+ {
+     Pad *p;
+     int ok = 0;
+-    if (!s_running || port >= MAX_PORTS) return 0;
+-    EnterCriticalSection(&s_lock);
+-    if ((p = pad_on(port)) != NULL) { *out = p->st; ok = 1; }
+-    LeaveCriticalSection(&s_lock);
++    if (port >= MAX_PORTS) return 0;
++    if (s_running) {
++        EnterCriticalSection(&s_lock);
++        if ((p = pad_on(port)) != NULL) { *out = p->st; ok = 1; }
++        LeaveCriticalSection(&s_lock);
++    }
++    if (!port && xbox_pad_touch) {
++        static volatile LONG reads;
++        if (!ok) memset(out, 0, sizeof *out);
++        if (xbox_pad_touch(&out->Gamepad, ok)) { out->dwPacketNumber += (DWORD)InterlockedIncrement(&reads); ok = 1; }
++    }
+     return ok;
+ }
+ 
+diff --git a/src/input/sdl3_pads.h b/src/input/sdl3_pads.h
+index ae2368d..8e084d1 100644
+--- a/src/input/sdl3_pads.h
++++ b/src/input/sdl3_pads.h
+@@ -21,6 +21,9 @@ void sdl3pads_start(void);
+ int sdl3pads_get(DWORD port, XINPUT_STATE *out);
+ /* 1 when a controller has this port (its motors are set). */
+ int sdl3pads_rumble(DWORD port, WORD lo, WORD hi);
++/* A program with controls on its screen (Android): adds what they hold to the first controller's state, for every read of
++ * it; there: a real controller has this port. 1: the port counts as taken. */
++extern int (*xbox_pad_touch)(XINPUT_GAMEPAD *g, int there);
+ #else
+ #define sdl3pads_start() ((void)0)
+ #define sdl3pads_get(port, out) 0
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 8322d2c..89c9307 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -51,10 +51,14 @@
+  * xbox_memory_layout.h and must match the definitions there -- a plain extern
+  * here binds to the TLS template rather than the calling thread's copy, which
+  * reads as every register being zero. */
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
++#endif
+ extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_seh_ebp;
++#endif
+ extern ptrdiff_t g_xbox_mem_offset;
+ 
+ /* Dispatch table lookup (for function pointer args) */
+@@ -11136,6 +11140,10 @@ static void kernel_thunk_dispatch(void)
+         xbox_GuestCpuAcquire();
+ }
+ 
++/* A program that can be put away (an app off the screen): called at every kernel call's safe point, it holds the title's
++ * threads there for as long as it does not return. */
++void (*xbox_bridge_gate)(void);
++
+ static void kernel_thunk_dispatch_body(void)
+ {
+     int slot = g_kernel_dispatch_slot;
+@@ -11147,6 +11155,7 @@ static void kernel_thunk_dispatch_body(void)
+      * arguments or takes any lock (xbox_IrqPost). After the slot is read,
+      * since a kernel call in the routine sets it again. */
+     xbox_IrqSafePoint();
++    if (xbox_bridge_gate) xbox_bridge_gate();
+ 
+     if (slot < 0 || slot >= XBOX_KERNEL_THUNK_TABLE_SIZE) {
+         fprintf(stderr, "  [KERNEL] bad slot %d\n", slot);
+diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
+index 4d33be3..5009eb8 100644
+--- a/src/kernel/kernel_hal.c
++++ b/src/kernel/kernel_hal.c
+@@ -52,7 +52,9 @@ static XBOX_THREAD_LOCAL KIRQL g_current_irql = PASSIVE_LEVEL;
+  * critical section, blocked against the thread that held it, and the title
+  * froze with IRQL raised on the blocked thread. Every change of
+  * g_current_irql is published here. */
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_fs_base;
++#endif
+ /* The offset lifted code adds to every guest address; host code that reads
+  * guest memory on its behalf uses the same one. */
+ extern ptrdiff_t g_xbox_mem_offset;
+@@ -133,7 +135,9 @@ static struct {
+     void *ra;
+     uint32_t guest_ra, guest_esp;   /* the host ra only ever names the bridge */
+ } s_holders[IRQL_HOLDERS];
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_esp;
++#endif
+ 
+ static void irql_holder_add(void *ra)
+ {
+@@ -476,6 +480,7 @@ static void irq_note_wait(int line, uint64_t posted_ns)
+  * keeps in these across a call is put back. g_fs_base stays: the
+  * routine runs on the holder's TIB, as on the console's one CPU (a device
+  * model's thread as holder: see irq_release_point). */
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_ebp;
+ extern RECOMP_TLS uint32_t g_seh_ebp, g_eflags;
+ extern RECOMP_TLS int g_df, g_fp_top, g_fp_cmp;
+@@ -485,6 +490,7 @@ extern RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
+ extern RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
+ extern RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
+ extern RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
++#endif
+ 
+ typedef struct {
+     uint32_t eax, ecx, edx, ebx, esi, edi, ebp, esp, seh_ebp, eflags;
+diff --git a/src/kernel/kernel_rtl.c b/src/kernel/kernel_rtl.c
+index a9853dd..84da785 100644
+--- a/src/kernel/kernel_rtl.c
++++ b/src/kernel/kernel_rtl.c
+@@ -427,7 +427,9 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
+  * pointer does not. */
+ extern ptrdiff_t g_xbox_mem_offset;
+ 
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_esp;
++#endif
+ extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
+ 
+ /* A guest backtrace, printed where the guest is standing.
+diff --git a/src/kernel/recomp_trace.c b/src/kernel/recomp_trace.c
+index 0b2d723..daac8dc 100644
+--- a/src/kernel/recomp_trace.c
++++ b/src/kernel/recomp_trace.c
+@@ -18,8 +18,10 @@
+ 
+ #include "xbox_memory_layout.h"
+ 
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
++#endif
+ 
+ /* A run that recurses produces trace lines without limit, and the useful
+  * window is rarely the first few thousand. The budget stops a diagnostic from
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index 37438fd..cbfc98e 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1554,9 +1554,28 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset)
+     return (volatile uint32_t *)((char *)g_nv2a_memory + offset);
+ }
+ 
++/* RECOMP_GPU_CPUS=<n>[,<n>...]: the processors for this thread, which executes the pushbuffer: on a phone, the fast ones
++ * the title's own threads (RECOMP_GUEST_CPUS) do not use. */
++static void nv2a_thread_cpus(void)
++{
++    const char *e = getenv("RECOMP_GPU_CPUS");
++    DWORD_PTR mask = 0;
++    while (e && *e) {
++        char *end;
++        unsigned long n = strtoul(e, &end, 10);
++        if (end == e) break;
++        if (n < sizeof mask * 8) mask |= (DWORD_PTR)1 << n;
++        e = *end ? end + 1 : end;
++    }
++    if (mask)
++        SetThreadAffinityMask(GetCurrentThread(), mask);
++}
++
+ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+ {
+     volatile uint32_t *regs = (volatile uint32_t *)param;
++    int worked = 1;
++    nv2a_thread_cpus();
+     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
+         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks
+          * nothing, leaves DMA_GET where it is and acknowledges no PFB flush,
+@@ -1716,6 +1735,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+                     get_written = put;
+                 }
+                 last_put = put; last_put_ms = now_ms;
++                worked = 1;
+                 /* GET as well as PUT. A title that stops submitting has either
+                  * finished or is spinning on the GPU catching up, and only GET
+                  * tells those apart -- D3D waits for GET to reach PUT before it
+@@ -1762,6 +1782,19 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
+                                + g_memory_offset) = GetTickCount();
+ 
++#ifdef __ANDROID__
++        {   /* On a battery: this processor rests once there has been nothing to do for a millisecond (0.1 ms at a time, and
++             * longer after half a second: the title is stopped, as when its app is off the screen). */
++            static LARGE_INTEGER hz, since;
++            LARGE_INTEGER t;
++            LONGLONG us;
++            if (!hz.QuadPart) QueryPerformanceFrequency(&hz);
++            QueryPerformanceCounter(&t);
++            if (worked) { since = t; worked = 0; }
++            us = (t.QuadPart - since.QuadPart) * 1000000 / hz.QuadPart;
++            if (us > 1000) { usleep(us > 500000 ? 4000 : 100); continue; }
++        }
++#endif
+         Sleep(0);  /* yield; the waiter is spinning on another core */
+     }
+     return 0;
+@@ -1814,7 +1847,9 @@ uint32_t g_xbox_code_hi = 0;
+ /* Global registers for recompiled code (via recomp_types.h) */
+ /* Each guest thread's TIB. The first thread uses the one the loader built;
+  * a spawned thread gets its own from xbox_AllocThreadTib(). */
++#ifndef RECOMP_REGS_SLOT
+ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
++#endif
+ 
+ /* The shape of the TLS block the loader built, so a new thread can be
+  * given one just like it: where the initialised image data starts, how
+@@ -1822,8 +1857,10 @@ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
+  * at is. Zero total means the image had no TLS directory. */
+ static uint32_t g_tls_template_va, g_tls_total, g_tls_thread_size = 64;
+ 
++#ifndef RECOMP_REGS_SLOT
+ RECOMP_TLS uint32_t g_eax = 0, g_ecx = 0, g_edx = 0, g_esp = 0;
+ RECOMP_TLS uint32_t g_ebx = 0, g_esi = 0, g_edi = 0;
++#endif
+ 
+ #ifdef RECOMP_ABI_CHECK
+ /* Report a lifted function that returned without restoring ebx/esi/edi.
+@@ -1885,9 +1922,11 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
+ #endif
+ 
+ /* SEH frame pointer bridge (see recomp_types.h for explanation) */
++#ifndef RECOMP_REGS_SLOT
+ RECOMP_TLS uint32_t g_seh_ebp = 0;
+ RECOMP_TLS double g_fp_stack[8];
+ RECOMP_TLS int g_fp_top = 0;
++#endif
+ 
+ /* Set once at startup. The generated code reads it at the ret of every
+  * --force-return function, so it has to be cheap and it has to default to
+@@ -1896,14 +1935,18 @@ RECOMP_TLS int g_fp_top = 0;
+ int g_force_return = 0;
+ /* x87 control and status. The reset default masks every exception and
+  * rounds to nearest, which is what the CRT expects before _control87. */
++#ifndef RECOMP_REGS_SLOT
+ RECOMP_TLS uint16_t g_fp_control_word = 0x037Fu;
+ RECOMP_TLS uint32_t g_mxcsr = 0x1F80u;
+ RECOMP_TLS int g_fp_cmp = 0;
+ RECOMP_TLS uint16_t g_fp_cc = 0x4000;
++#endif
+ 
+ /* Defined below, with the other guest registers. */
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_ebp;
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
++#endif
+ 
+ /* ---- non-local jumps ---------------------------------------------------
+  *
+@@ -2607,13 +2650,17 @@ void xbox_WatchdogStart(void)
+ }
+ 
+ /* SSE. 128 bits of architectural state, per-thread like the rest. */
++#ifndef RECOMP_REGS_SLOT
+ RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
+ RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
+ RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
+ RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
++#endif
+ /* Last frame established by `mov ebp, esp`. Read by frameless functions
+  * that address their caller's frame through ebp. */
++#ifndef RECOMP_REGS_SLOT
+ RECOMP_TLS uint32_t g_ebp = 0;
++#endif
+ 
+ /* EFLAGS.DF. Zero means the string instructions walk forwards, which is the
+  * ABI's resting state and what almost every one of them does -- so this is
+@@ -2622,10 +2669,14 @@ RECOMP_TLS uint32_t g_ebp = 0;
+  * `std; repne scasb`, and memmove goes backwards when its regions overlap the
+  * wrong way. Thread-local, because `std` and the `cld` that undoes it can land
+  * in different lifted bodies of the same guest routine. */
++#ifndef RECOMP_REGS_SLOT
+ RECOMP_TLS int g_df = 0;
++#endif
+ /* EFLAGS: the image pushfd and popfd use (see recomp_types.h). Bit 1 is
+  * always set and IF is on, as in any guest thread the kernel schedules. */
++#ifndef RECOMP_REGS_SLOT
+ RECOMP_TLS uint32_t g_eflags = 0x00000202u;
++#endif
+ 
+ /* ICALL trace ring buffer */
+ volatile uint32_t g_icall_trace[16] = {0};
+diff --git a/src/kernel/xbox_memory_layout.h b/src/kernel/xbox_memory_layout.h
+index 8a0a6c2..02a09dd 100644
+--- a/src/kernel/xbox_memory_layout.h
++++ b/src/kernel/xbox_memory_layout.h
+@@ -443,7 +443,9 @@ extern uint32_t g_xbox_stack_size;
+  * thread gets its own from xbox_AllocThreadTib() and points g_fs_base at
+  * it. */
+ #define XBOX_TIB_MAIN       0x00004000
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_fs_base;
++#endif
+ #define XBOX_FS_BASE        g_fs_base
+ 
+ #define XBOX_STACK_BASE     g_xbox_stack_base
+diff --git a/src/platform/win32_compat.c b/src/platform/win32_compat.c
+index f2b13a5..b279a4e 100644
+--- a/src/platform/win32_compat.c
++++ b/src/platform/win32_compat.c
+@@ -29,6 +29,9 @@
+ #include <sched.h>
+ #include <fenv.h>
+ #include <sys/mman.h>
++#if defined(__linux__)
++#include <sys/syscall.h>
++#endif
+ #include <sys/stat.h>
+ #include <sys/resource.h>
+ #include <limits.h>
+@@ -2057,6 +2060,8 @@ static int anon_map_fd(const char *name)
+     int fd = shm_open(shm_name, O_CREAT | O_RDWR | O_EXCL, 0600);
+     if (fd >= 0) shm_unlink(shm_name);
+     return fd;
++#elif defined(__ANDROID__)
++    return (int)syscall(SYS_memfd_create, name ? name : "xbox_map", 0);    /* bionic has it from Android 11 on */
+ #else
+     return memfd_create(name ? name : "xbox_map", 0);
+ #endif
+diff --git a/src/usb/ohci.c b/src/usb/ohci.c
+index 64a5e53..f26d9ba 100644
+--- a/src/usb/ohci.c
++++ b/src/usb/ohci.c
+@@ -61,7 +61,7 @@ extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
+ #else
+ #  define OHCI_TLS __thread
+ #endif
+-#ifndef RECOMP_REGS_STRUCT
++#ifndef RECOMP_REGS_SLOT
+ extern OHCI_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern OHCI_TLS uint32_t g_ebx, g_esi, g_edi;
+ extern OHCI_TLS uint32_t g_fs_base;
+diff --git a/src/usb/usb_xblc.c b/src/usb/usb_xblc.c
+index 7cb28d0..6d52790 100644
+--- a/src/usb/usb_xblc.c
++++ b/src/usb/usb_xblc.c
+@@ -22,8 +22,12 @@
+ #  if defined(XBOXRECOMP_SDL3) && !defined(__ANDROID__)
+ #    include <SDL3/SDL.h>
+ #    define MIC_SDL 1                   /* the Linux game's microphone */
+-#  elif defined(XBLC_SDL2)
+-#    include <SDL.h>                    /* asks for the permission */
++#  elif defined(XBOXRECOMP_SDL3) || defined(XBLC_SDL2)
++#    ifdef XBOXRECOMP_SDL3              /* asks for the permission */
++#      include <SDL3/SDL.h>
++#    else
++#      include <SDL.h>
++#    endif
+ #    include <aaudio/AAudio.h>
+ #    define MIC_AAUDIO 1                /* the Android app's */
+ #  endif
+@@ -695,6 +699,20 @@ static void dev_close(void)
+  * microphone's thread only. A no is kept until the player turns the
+  * microphone on again. An app without RECORD_AUDIO in its manifest is told no
+  * without a question. */
++#ifdef XBOXRECOMP_SDL3
++static volatile int s_answer;
++static void SDLCALL perm_answer(void *u, const char *name, bool granted) { (void)u; (void)name; s_answer = granted ? 1 : 0; }
++static int ask_permission(void)
++{
++    s_answer = -1;
++    if (!SDL_RequestAndroidPermission("android.permission.RECORD_AUDIO", perm_answer, NULL)) return 0;
++    while (s_answer < 0) Sleep(50);
++    return s_answer;
++}
++#else
++static int ask_permission(void) { return SDL_AndroidRequestPermission("android.permission.RECORD_AUDIO") == SDL_TRUE; }
++#endif
++
+ static unsigned dev_open(unsigned rate)
+ {
+     static int allowed = -1;
+@@ -705,7 +723,7 @@ static unsigned dev_open(unsigned rate)
+     if (!SDL_WasInit(SDL_INIT_AUDIO))
+         return 1;                       /* the game is not up yet */
+     if (allowed < 0 || (!allowed && s_ask_again))
+-        allowed = SDL_AndroidRequestPermission("android.permission.RECORD_AUDIO") == SDL_TRUE;
++        allowed = ask_permission();
+     s_ask_again = 0;
+     if (!allowed)
+         return 5;
+diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
+index 92fbb8b..b685d31 100644
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -165,13 +165,17 @@ extern uint32_t g_xbox_code_hi;
+ #  define RECOMP_TLS _Thread_local
+ #endif
+ 
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
++#endif
+ 
+ /* x87 stack. Per-thread for the same reason the integer registers are:
+  * arguments are passed in st(0)/st(1) across call boundaries. */
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS double g_fp_stack[8];
+ extern RECOMP_TLS int g_fp_top;
++#endif
+ 
+ /**
+  * SEH frame pointer bridge.
+@@ -189,10 +193,14 @@ extern RECOMP_TLS int g_fp_top;
+  * Per-thread, because a TIB is. fs:[0] is the SEH chain head and fs:[4]
+  * reaches the CRT's per-thread data, so a single shared base makes every
+  * guest thread the same thread as far as the CRT is concerned. */
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_fs_base;
++#endif
+ #define XBOX_FS_BASE g_fs_base
+ 
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_seh_ebp;
++#endif
+ 
+ /* ---- non-local jumps (setjmp / longjmp) --------------------------------
+  *
+@@ -234,7 +242,9 @@ extern RECOMP_TLS uint32_t g_seh_ebp;
+ #include <setjmp.h>
+ jmp_buf *recomp_setjmp_slot(uint32_t buf_va);
+ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value);
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_ebp;
++#endif
+ 
+ /* EFLAGS.DF, and the signed step the string instructions take because of it.
+  *
+@@ -248,8 +258,10 @@ extern RECOMP_TLS uint32_t g_ebp;
+  * be found by name, and the dashboard rebooted rather than showing a UI.
+  * memmove's overlapping case is the same instruction and the same bug.
+  */
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS int g_df;
+ extern RECOMP_TLS uint32_t g_eflags; /* EFLAGS image: pushfd, popfd, calls */
++#endif
+ #define RECOMP_DF_STEP(n) (g_df ? -(int32_t)(n) : (int32_t)(n))
+ 
+ /* EFLAGS as pushfd and popfd see it.
+@@ -286,16 +298,20 @@ void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
+    above is: one guest routine can lift to several C functions, so a compare
+    and the FNSTSW that reads it can land in different bodies, and the control
+    word has to survive a call. (g_fp_stack/g_fp_top are declared above.) */
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint16_t g_fp_control_word;
+ extern RECOMP_TLS int g_fp_cmp;
+ extern RECOMP_TLS uint16_t g_fp_cc;
++#endif
+ /* SSE control and status (MXCSR), reset value 0x1F80: every exception
+  * masked, rounding to nearest. Like the x87 control word it is guest state
+  * that STMXCSR stores and LDMXCSR loads; the host's MXCSR is never changed.
+  * The rounding-control bits (13-14) steer CVTSS2SI/CVTSD2SI. The exception
+  * flags (bits 0-5) are not modelled and read as clear, as the x87 status
+  * word's exception byte is not. */
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS uint32_t g_mxcsr;
++#endif
+ /* x87 precision control (control word bits 8-9). The stack is double-backed,
+  * which matches PC=53 and is close enough for PC=64, but PC=24 -- what the
+  * Xbox runs with -- rounds every arithmetic result to float. A title that
+@@ -703,8 +719,10 @@ typedef union RecompXmm {
+ } RecompXmm;
+ #endif
+ 
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
+ extern RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
++#endif
+ 
+ /* -- construction -- */
+ 
+@@ -1617,8 +1635,10 @@ typedef union RecompMmx {
+ } RecompMmx;
+ #endif
+ 
++#ifndef RECOMP_REGS_SLOT
+ extern RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
+ extern RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
++#endif
+ 
+ static inline RecompMmx MMX_ZERO(void) { RecompMmx r; r.q = 0; return r; }
+ 
+-- 
+2.56.1.windows.1
+

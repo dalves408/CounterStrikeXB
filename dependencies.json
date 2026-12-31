@@ -1,7 +1,7 @@
 {
     "xboxrecomp":  {
                        "url":  "https://github.com/sp00nznet/xboxrecomp.git",
-                       "commit":  "d3a96c9fe4a03d2afdb138ea0e3d6a70d13ce22d",
+                       "commit":  "be707e1b8636b5cf8134fa6336c4e1af4f5ad935",
                        "base_commit":  "343b6d8901723b37ce568b2418c5df4e1fe1d223",
                        "tag":  "v0.17.0",
                        "local_patches":  [
@@ -61,7 +61,10 @@
                                              "patches/xboxrecomp/0054-pb_exec-the-real-fence-methods-12-14-and-the-draws-a.patch",
                                              "patches/xboxrecomp/0055-nvnet-system-link-NAT-and-Tailscale-peers-on-Linux.patch",
                                              "patches/xboxrecomp/0056-kernel-DES-without-a-library-and-the-emulated-disk-o.patch",
-                                             "patches/xboxrecomp/0057-apu-video-build-SDL3-in-place-of-SDL2-on-POSIX-XBOXR.patch"
+                                             "patches/xboxrecomp/0057-apu-video-build-SDL3-in-place-of-SDL2-on-POSIX-XBOXR.patch",
+                                             "patches/xboxrecomp/0058-android-registers-in-a-TLS-slot-on-screen-pads-the-a.patch",
+                                             "patches/xboxrecomp/0059-pushbuffer-planned-vertex-fetch-one-search-per-detou.patch",
+                                             "patches/xboxrecomp/0060-platform-ExitProcess-ends-the-process-without-exit-s.patch"
                                          ],
                        "patch_identity":  "CounterStrikeXB2 \u003ccs2@local\u003e 2026-11-11T06:00:00-08:00",
                        "path":  "tools/xboxrecomp",

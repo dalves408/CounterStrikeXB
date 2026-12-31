@@ -14,6 +14,11 @@
 #include "port.h"
 #include "cs_settings.h"
 #include "vk/vk_host.h"
+#ifdef __ANDROID__
+#include "touch.h"
+#include "cs_overlay.h"
+#include "cs_launch.h"
+#endif
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern HWND xbox_fb_window(void);
@@ -114,16 +119,49 @@ int vkr_window_surface(void *instance, void *out)
 }
 void vkr_window_size(int *w, int *h) { *w = s_w; *h = s_h; }
 unsigned vkr_window_epoch(void) { return s_epoch; }
+#ifdef __ANDROID__
+/* Off the screen there is no surface, and drawing on the old one ends in the driver: the picture under way is finished
+ * but not shown (the game may be spinning on it), and the game waits at its next kernel call until the app is back. A match with other players goes on, unseen. */
+static atomic_int s_bg;
+void port_window_wake(void);
+static pthread_mutex_t s_pm = PTHREAD_MUTEX_INITIALIZER;
+void port_window_pausing(void)
+{
+    int i;
+    s_bg = 1;
+    for (i = 0; i < 100 && pthread_mutex_trylock(&s_pm); i++) usleep(5000);
+    if (i < 100) pthread_mutex_unlock(&s_pm);
+}
+void port_window_fresh(void) { s_epoch++; s_bg = 0; port_window_wake(); }
+static void gate(void) { while (s_bg && !cs_launch_net_match()) usleep(20000); }
+int vkr_window_hold(void)
+{
+    if (s_bg) return 0;
+    pthread_mutex_lock(&s_pm);
+    if (!s_bg) return 1;
+    pthread_mutex_unlock(&s_pm);
+    return 0;
+}
+void vkr_window_release(void) { pthread_mutex_unlock(&s_pm); }
+#endif
 int vkr_host_layers(VkrLayer *out, int max)
 {
     PortLayer p[16];
     int i, n;
+#ifdef __ANDROID__
+    extern volatile int port_first_run_open;
+    int t = port_first_run_open || cs_overlay_active() ? 0 : port_touch_layers(out, max, s_w, s_h);      /* under the menus */
+    out += t; max -= t;
+#endif
     port_ui_lock();                              /* until vkr_host_layers_done */
     n = port_ui_layers(p, max < 16 ? max : 16);
     for (i = 0; i < n; i++) {
         out[i].x = p[i].x; out[i].y = p[i].y; out[i].w = (uint32_t)p[i].w; out[i].h = (uint32_t)p[i].h;
         out[i].opaque = p[i].opaque; out[i].id = p[i].id; out[i].version = p[i].version; out[i].px = p[i].px;
     }
+#ifdef __ANDROID__
+    n += t;
+#endif
     return n;
 }
 void vkr_host_layers_done(void) { port_ui_unlock(); }
@@ -137,7 +175,11 @@ void port_window_wake(void)
     e.type = s_ev_wake;
     if (!SDL_PushEvent(&e)) s_wake = 0;
 }
+#ifdef __ANDROID__
+void port_window_fullscreen(int on) { (void)on; }        /* always */
+#else
 void port_window_fullscreen(int on) { s_full_req = on != 0; port_window_wake(); }
+#endif
 void port_window_request(int w, int h, const char *title)
 {
     if (title) { pthread_mutex_lock(&s_mx); snprintf(s_req_title, sizeof s_req_title, "%s", title); s_title_new = 1; pthread_mutex_unlock(&s_mx); }
@@ -197,6 +239,21 @@ static void on_event(const SDL_Event *e)         /* the menus first, then the ga
     int took = 0;
     float d = SDL_GetWindowPixelDensity(s_win);
     switch (e->type) {
+#ifdef __ANDROID__
+    case SDL_EVENT_FINGER_DOWN: case SDL_EVENT_FINGER_MOTION: case SDL_EVENT_FINGER_UP: case SDL_EVENT_FINGER_CANCELED: {
+        extern volatile int port_first_run_open;
+        static uint64_t one; static int held;     /* in a menu the first finger is the mouse */
+        int x = (int)(e->tfinger.x * (float)s_w), y = (int)(e->tfinger.y * (float)s_h), down = e->type == SDL_EVENT_FINGER_DOWN;
+        if (held || port_first_run_open || cs_overlay_active()) {
+            port_touch_release();
+            if (down && !held) { held = 1; one = e->tfinger.fingerID; port_ui_mouse(x, y, 0, 0, 0); port_ui_mouse(x, y, 1, 1, 0); }
+            else if (held && one == e->tfinger.fingerID) {
+                port_ui_mouse(x, y, 0, 0, 0);
+                if (e->type != SDL_EVENT_FINGER_MOTION) { held = 0; port_ui_mouse(x, y, 1, 0, 0); }
+            }
+        } else if (port_touch_event(e, s_w, s_h) == 2) { port_ui_key(VK_F1, 1, 1, NULL); port_ui_key(VK_F1, 1L | 3L << 30, 0, NULL); }
+        return; }
+#endif
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: {
         int down = e->type == SDL_EVENT_KEY_DOWN, vk = e->key.key == SDLK_AC_BACK ? VK_F1 : vk_of(e->key.key);
         long l = 1L | (e->key.repeat || !down ? 1L << 30 : 0) | (e->key.mod & SDL_KMOD_ALT ? 1L << 29 : 0) | (down ? 0 : 1L << 31);
@@ -212,6 +269,28 @@ static void on_event(const SDL_Event *e)         /* the menus first, then the ga
     }
     if (!took || e->type == SDL_EVENT_KEY_UP || e->type == SDL_EVENT_MOUSE_BUTTON_UP) xbox_InputSdlEvent(e);
 }
+
+/* The next event, or none within ms. On Android SDL_WaitEventTimeout looks every millisecond, all through a game, and each
+ * look wakes a core; this sleeps until an event is pushed. SDL tells a watcher just before the event is in the queue. */
+#ifdef __ANDROID__
+static SDL_Semaphore *s_ev_sem;
+static bool SDLCALL ev_pushed(void *u, SDL_Event *e) { (void)u; (void)e; SDL_SignalSemaphore(s_ev_sem); return true; }
+static bool next_event(SDL_Event *e, int ms)
+{
+    if (!s_ev_sem) {
+        if (!(s_ev_sem = SDL_CreateSemaphore(0))) return SDL_WaitEventTimeout(e, ms);
+        SDL_AddEventWatch(ev_pushed, NULL);
+    }
+    if (SDL_PollEvent(e)) return true;
+    if (!SDL_WaitSemaphoreTimeout(s_ev_sem, ms)) return SDL_PollEvent(e);
+    while (SDL_TryWaitSemaphore(s_ev_sem)) ;
+    if (SDL_PollEvent(e)) return true;
+    SDL_DelayNS(200000);
+    return SDL_PollEvent(e);
+}
+#else
+#define next_event SDL_WaitEventTimeout
+#endif
 
 int port_window_main(int (*guest)(void))
 {
@@ -231,7 +310,11 @@ int port_window_main(int (*guest)(void))
     m = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
     if (v) sscanf(v, "%dx%d", &w, &h);
     else if (m && m->h < 1080) { h = m->h * 3 / 4; w = h * 4 / 3; }
-    s_win = SDL_CreateWindow(s_title, w, h, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    s_win = SDL_CreateWindow(s_title, w, h, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
+#ifdef __ANDROID__
+                             | SDL_WINDOW_FULLSCREEN
+#endif
+                             );
     if (!s_win) { fprintf(stderr, "[WIN] %s\n", SDL_GetError()); port_fatal("The game needs a graphics card with a Vulkan driver."); return 1; }
     fprintf(stderr, "[WIN] %s, %s video, %dx%d\n", SDL_GetPlatform(), SDL_GetCurrentVideoDriver(), w, h);
     SDL_DisableScreenSaver();
@@ -241,6 +324,10 @@ int port_window_main(int (*guest)(void))
     if (f && *f == '1') s_full_req = 1;
     s_ev_wake = SDL_RegisterEvents(2); s_ev_done = s_ev_wake + 1;
     xbox_InputSdlInit();
+#ifdef __ANDROID__
+    port_touch_start();
+    { extern void (*xbox_bridge_gate)(void); xbox_bridge_gate = gate; }
+#endif
     s_loop = 1;
     s_guest = guest;
     pthread_attr_init(&a);
@@ -248,7 +335,7 @@ int port_window_main(int (*guest)(void))
     if (pthread_create(&th, &a, guest_thread, NULL)) { port_fatal("The game could not start."); return 1; }
     pthread_detach(th);
     while (run) {
-        if (SDL_WaitEventTimeout(&e, 10)) do {
+        if (next_event(&e, 10)) do {
             if (e.type == s_ev_wake) { s_wake = 0; continue; }
             if (e.type == s_ev_done || e.type == SDL_EVENT_QUIT) { run = 0; break; }
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) { s_full_req = !s_full; continue; }
@@ -272,6 +359,10 @@ int port_window_main(int (*guest)(void))
         script_keys();
     }
     fflush(stderr);
+#ifdef __ANDROID__
+    port_android_quit();
+#else
     SDL_HideWindow(s_win);
+#endif
     _exit(0);                                    /* the game's threads cannot be stopped half way */
 }

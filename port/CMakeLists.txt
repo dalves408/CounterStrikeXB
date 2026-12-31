@@ -16,6 +16,9 @@ set(XBOXRECOMP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 # No fused multiply-adds: they round differently, and the consoles of a system link match must compute the same.
 add_compile_options(-ffp-contract=off -fno-strict-aliasing -fno-omit-frame-pointer -fsigned-char)
 add_compile_definitions(_GNU_SOURCE)
+if(ANDROID)      # where the game's registers are kept
+    add_compile_options(-include ${CMAKE_CURRENT_SOURCE_DIR}/include/recomp_regs.h)
+endif()
 option(CS_RELEASE "Player build" OFF)
 if(CS_RELEASE)
     add_compile_definitions(CS_RELEASE=1)
@@ -35,6 +38,9 @@ set(CS_INCLUDES include ${SRC} ${SRC}/recomp ${SRC}/recomp/gen ${CS_ROOT}/instal
 add_library(game_code STATIC ${GEN})
 target_compile_options(game_code PRIVATE -O2 -w -fms-extensions)
 target_compile_definitions(game_code PRIVATE RECOMP_REG_PROMOTE)
+if(ANDROID)
+    target_compile_definitions(game_code PRIVATE RECOMP_REGS_READY)
+endif()
 target_include_directories(game_code PRIVATE ${CS_INCLUDES})
 
 set(CS_SOURCES
@@ -63,8 +69,16 @@ foreach(L glslang HLSL SPIRV glslang-default-resource-limits MachineIndependent 
         list(APPEND GLSLANG_LIBS ${LIB_${L}})
     endif()
 endforeach()
-add_executable(counterstrikexb ${CS_SOURCES})
+if(ANDROID)      # an app is a library that Android's own program loads (port/android)
+    add_library(counterstrikexb SHARED ${CS_SOURCES} src/android.c src/touch.c src/regs_android.c)
+    set_target_properties(counterstrikexb PROPERTIES OUTPUT_NAME main)
+    target_link_libraries(counterstrikexb PRIVATE log android aaudio)
+    target_link_options(counterstrikexb PRIVATE -Wl,-z,max-page-size=16384 -Wl,-Bsymbolic -Wl,--no-undefined)
+else()
+    add_executable(counterstrikexb ${CS_SOURCES})
+    target_link_libraries(counterstrikexb PRIVATE pthread)
+endif()
 target_compile_options(counterstrikexb PRIVATE -O2 -fms-extensions -fshort-wchar -Wno-everything)
 target_include_directories(counterstrikexb PRIVATE ${CS_INCLUDES})
 target_link_libraries(counterstrikexb PRIVATE -Wl,--start-group game_code xboxrecomp -Wl,--end-group
-    vk_hlsl ${GLSLANG_LIBS} ${VULKAN_LIB} z pthread m dl)
+    vk_hlsl ${GLSLANG_LIBS} ${VULKAN_LIB} z m dl)

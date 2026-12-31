@@ -29,7 +29,11 @@ void cs_settings_defaults(CsSettings *s)
     s->scale_x2 = 2;
     s->fullscreen = 1;      /* a fresh install starts fullscreen; settings.ini keeps the player's choice */
     s->stretch = 0;
+#ifdef __ANDROID__
+    s->widescreen = 1;      /* no phone or tablet to speak of is 4:3 */
+#else
     s->widescreen = 0;
+#endif
     s->vsync = 0;
     s->frame_rate = 60;
     s->msaa = 1;

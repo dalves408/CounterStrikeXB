@@ -356,7 +356,7 @@ static void frame_stats(DWORD now, const Pl *me)
 void cs_bot_tick(void)
 {
     static int was_alive, goal = -1, target = -1, unstick; static float frags, health;
-    static DWORD t_look, t_plan, t_seen, t_stuck, t_un, t_spawn, t_fire, t_reload, t_jump;
+    static DWORD t_look, t_plan, t_seen, t_stuck, t_un, t_spawn, t_fire, t_reload, t_jump, t_free; static int no_way; static float free_yaw;
     static int lives, explore, in_area = -1; static DWORD t_scope, t_try, t_last, t_away; static int hit_who; static float hit_frags;
     static V3 at_stuck; static int visible, fired, moved, s_shots; static DWORD t_note;
     DWORD now = GetTickCount();
@@ -392,7 +392,7 @@ void cs_bot_tick(void)
         else if (now - t_seen > 2500) target = -1;
     }
     /* the way: to the nearest enemy, else anywhere */
-    if (s_nav_n && (s_path_n == 0 || s_path_i >= s_path_n || now - t_plan > 4000)) {
+    if (s_nav_n && (int)(t_free - now) <= 0 && (s_path_n == 0 || s_path_i >= s_path_n || now - t_plan > 4000)) {
         float bd = 1e9f; int from = area_at(me->pos), en = -1;
         for (i = 0; i < s_npl; i++) if (s_pl[i].alive && s_pl[i].team && s_pl[i].team != me->team) { float dd = dist3(s_pl[i].pos, me->pos); if (dd < bd) { bd = dd; en = i; } }
         if (explore && target < 0 && (int)(t_away - now) <= 0) { if (goal < 0 || s_path_i >= s_path_n) goal = least_seen(from); }
@@ -402,7 +402,11 @@ void cs_bot_tick(void)
         if (!find_path(from, goal)) {
             if (explore && goal >= 0 && s_stuck_n[goal] < 60000) { s_stuck_n[goal]++; s_mem_dirty = 1; }     /* no way there */
             goal = -1;
-        }
+            if (++no_way > 40) {                 /* on top of a crate, say, which the map's areas know no way down from: straight on and off it */
+                no_way = 0; t_free = now + 1500; free_yaw = (float)(rand() % 360);
+                fprintf(stderr, "[BOT] no way from %.0f %.0f %.0f: straight on\n", me->pos.x, me->pos.y, me->pos.z);
+            }
+        } else no_way = 0;
     }
     want = me->pos;
     if (s_path_n > 1 && s_path_i < s_path_n) {
@@ -416,6 +420,7 @@ void cs_bot_tick(void)
     }
     d.x = want.x - me->pos.x; d.y = want.y - me->pos.y;
     if (walking) { move = atan2f(d.y, d.x) * RAD; wyaw = move; }
+    else if ((int)(t_free - now) > 0) { walking = 1; move = wyaw = free_yaw; }
     if (target >= 0 && (int)(t_away - now) <= 0) {   /* fight */
         for (i = 0; i < s_npl; i++) if (s_pl[i].idx == target) break;
         if (i < s_npl && s_pl[i].alive) {
@@ -446,9 +451,18 @@ void cs_bot_tick(void)
         } else target = -1;
     } else if (fired && now - t_seen > 2500) { t_reload = now; fired = 0; }
     if (now - t_reload < 200) o.analog[B_X] = 255;
+    {   /* four seconds on one spot with nobody to shoot (on a crate above the place it wants to be, say): off in some direction */
+        static V3 at; static DWORD t_at;
+        if (dist2(me->pos, at) > 40 || visible || now - t_spawn < BUY_MS + 3000) { at = me->pos; t_at = now; }
+        else if (now - t_at > 4000) {
+            t_at = now; t_free = now + 1500; free_yaw = (float)(rand() % 360); s_path_n = 0; goal = -1;
+            fprintf(stderr, "[BOT] idle at %.0f %.0f %.0f: straight on\n", me->pos.x, me->pos.y, me->pos.z);
+        }
+    }
     /* stuck? jump, then to the side, then another way */
     if (dist2(me->pos, at_stuck) > 8 && now - t_spawn > BUY_MS) moved = 1;          /* not before: the round's start holds everyone */
-    if (dist2(me->pos, at_stuck) > 28 || !walking || !moved) { at_stuck = me->pos; t_stuck = now; unstick = 0; }
+    if (dist2(me->pos, at_stuck) > 28 || !walking || (!moved && now - t_spawn < BUY_MS + 6000)) {   /* pushed against a crate from the start: stuck too */
+        at_stuck = me->pos; t_stuck = now; unstick = 0; }
     else if (now - t_stuck > 700 && now - t_un > 700) {
         t_un = now; unstick++;
         t_jump = now;

@@ -64,7 +64,7 @@ typedef struct {
 } Rt;
 typedef struct { uint32_t va, w, h, used; VkrImage *im; } Ds;
 typedef struct {
-    uint32_t offset, w, h, color, pitch, used, verified;
+    uint32_t offset, w, h, color, pitch, used, verified, whole, still;      /* whole: when all of it was last compared; still: how many times in a row it was the same */
     uint64_t hash, sig;
     int pack_req;                               /* a hi-res replacement on its way (cs_pack_request) */
     size_t pack_bytes;                          /* im is a replacement, of this size */
@@ -505,7 +505,18 @@ static VkrImage *get_tex(const Nv2aTexture *t, int *opaque, int *mips)
     }
     if (e) { e->used = s_frame; if (e->verified == s_frame + 1) return pack_poll(e, mips); }
     sig = sample_sig(mem + t->offset, n);
-    if (e && e->sig == sig && hash_bytes(mem + t->offset, n) == e->hash) { e->verified = s_frame + 1; return pack_poll(e, mips); }
+    if (e && e->sig == sig) {
+        /* Up to 32 KB sig is all of it. A larger one that has been the same for a second is compared whole every eighth
+         * frame, and by its samples in between: reading every picture in view in full every frame is what a phone feels. */
+        if (n <= 32768 || (e->still >= 60 && s_frame - e->whole < 8)) { e->verified = s_frame + 1; return pack_poll(e, mips); }
+        if (hash_bytes(mem + t->offset, n) == e->hash) {
+            if (e->still < 60) e->still++;
+            if (e->still == 59) e->whole = s_frame - (uint32_t)((e - s_tx) & 7);     /* so that they do not all come due together */
+            else e->whole = s_frame;
+            e->verified = s_frame + 1;
+            return pack_poll(e, mips);
+        }
+    }
     if (e && e->pack_bytes) { free_i = (int)(e - s_tx); tex_drop(e); e = NULL; }       /* new contents: back to a picture of its own */
     if (!e) {
         unsigned block = d3d8_format_dxt_block_bytes(t->color);
@@ -526,7 +537,7 @@ static VkrImage *get_tex(const Nv2aTexture *t, int *opaque, int *mips)
         e->pack_req = cs_pack_request(t->color, t->width, t->height, mem + t->offset, n);
     }
     if (!tex_fill(e->im, t, mem + t->offset, want)) { tex_drop(e); return s_white; }
-    e->hash = hash_bytes(mem + t->offset, n); e->sig = sig; e->verified = s_frame + 1; e->used = s_frame;
+    e->hash = hash_bytes(mem + t->offset, n); e->sig = sig; e->verified = s_frame + 1; e->used = s_frame; e->whole = e->still = 0;
     st_decodes++;
     return pack_poll(e, mips);
 }
@@ -818,11 +829,11 @@ static void vk_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             if ((r->cull_face == 0x405 && !front) || (r->cull_face == 0x404 && front) || r->cull_face == 0x408) continue;
         }
         for (k = 0; k < 3; k++) {
-            v[kept] = q[k];
-            if (isinf(v[kept].rhw)) v[kept].rhw = 1.0f;
-            if (xs != 1.0f) v[kept].x = v[kept].x * xs + xo;
-            if (ys != 1.0f) v[kept].y = v[kept].y * ys + yo;
-            kept++;
+            Nv2aVertex t = q[k];                    /* here, not in the ring: reading that back is very slow */
+            if (isinf(t.rhw)) t.rhw = 1.0f;
+            if (xs != 1.0f) t.x = t.x * xs + xo;
+            if (ys != 1.0f) t.y = t.y * ys + yo;
+            v[kept++] = t;
         }
     }
     if (!kept) return;
@@ -986,12 +997,17 @@ static void quad(VkrImage *im, float x, float y, float w, float h, float W, floa
     vkr_draw(&d, 4, 0);
 }
 
+#ifdef __ANDROID__
+#define LAYERS 48          /* the touch controls, let go and pressed (port/src/touch.c) */
+#else
+#define LAYERS 16
+#endif
 /* the menus' pictures, kept on the card until they change */
 static VkrImage *layer_image(const VkrLayer *l)
 {
-    static struct { uint32_t id, version, used; VkrImage *im; } tab[16];
+    static struct { uint32_t id, version, used; VkrImage *im; } tab[LAYERS];
     int i, k = 0;
-    for (i = 0; i < 16; i++) {
+    for (i = 0; i < LAYERS; i++) {
         if (tab[i].im && tab[i].id == l->id && tab[i].im->w == l->w && tab[i].im->h == l->h) { k = i; goto have; }
         if (!tab[i].im) k = i; else if (tab[k].im && tab[i].used < tab[k].used) k = i;
     }
@@ -1050,8 +1066,8 @@ static void present_frame(uint32_t fb_va)
     static uint32_t *ov; static VkrImage *ov_im;
     static uint64_t sent[2];
     const uint32_t key = 0x00010203u;
-    VkrImage *out, *lim[16], *lut = NULL;
-    VkrLayer l[16];
+    VkrImage *out, *lim[LAYERS], *lut = NULL;
+    VkrLayer l[LAYERS];
     Rt *rt = NULL;
     float x, y, w, h, W, H, fw, fh;
     int i, n, movie = 0;
@@ -1070,7 +1086,7 @@ static void present_frame(uint32_t fb_va)
     }
     if (rt) { rt_resolve(rt); give_back(); lut = gamma_lut(); }
     /* and the menus: before vkp_begin, which sends the frame to the card */
-    n = vkr_host_layers(l, 16);
+    n = vkr_host_layers(l, LAYERS);
     for (i = 0; i < n; i++) lim[i] = layer_image(&l[i]);
     vkr_host_layers_done();
     t0 = cs_now_ms();

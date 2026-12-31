@@ -1,0 +1,48 @@
+From be707e1b8636b5cf8134fa6336c4e1af4f5ad935 Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] platform: ExitProcess ends the process without exit()'s
+ destructors
+
+---
+ src/kernel/kernel_bridge.c  | 3 +--
+ src/platform/win32_compat.c | 9 ++++++++-
+ 2 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 89c9307..d572235 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -1856,8 +1856,7 @@ static void bridge_HalReturnToFirmware(void)
+      * RECOMP_ICALL_FEEDBACK is on. */
+     RECOMP_ICALL_FEEDBACK_DUMP();
+ 
+-    /* The missing-file summary, for the same reason. On POSIX ExitProcess is
+-     * exit() and atexit runs after all; the summary prints once either way. */
++    /* The missing-file summary, for the same reason. */
+     xbox_missing_summary("firmware");
+ 
+     /* Let a host-played FMV finish before the process goes away.
+diff --git a/src/platform/win32_compat.c b/src/platform/win32_compat.c
+index b279a4e..097cbd7 100644
+--- a/src/platform/win32_compat.c
++++ b/src/platform/win32_compat.c
+@@ -1706,7 +1706,14 @@ VOID OutputDebugStringA(LPCSTR str)
+     if (str) fputs(str, stderr);
+ }
+ 
+-VOID ExitProcess(UINT exitCode) { exit((int)exitCode); }
++/* As on Windows, no atexit handlers and no destructors: the other threads are still running, and one that met a mutex
++ * exit() had destroyed ended the process with a signal instead (seen on Android at a quick reboot). */
++VOID ExitProcess(UINT exitCode)
++{
++    fflush(stdout);
++    fflush(stderr);
++    _exit((int)exitCode);
++}
+ 
+ BOOL IsDebuggerPresent(void)
+ {
+-- 
+2.56.1.windows.1
+

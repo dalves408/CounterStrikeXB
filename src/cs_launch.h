@@ -9,4 +9,5 @@ void cs_launch_restore(void);   /* main.c, after xbox_kernel_bridge_init() */
 int cs_launch_xbox_live_match(void);
 /* ...into any match (training 2, single player 3, System Link 4, Xbox Live 5); 0 for the menus. */
 int cs_launch_match(void);
+int cs_launch_net_match(void);      /* one with other players: System Link or Xbox Live */
 #endif

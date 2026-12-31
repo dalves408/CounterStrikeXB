@@ -10,7 +10,7 @@
  * RECOMP_REGS_READY: the generated code, which only runs on threads whose registers have been set up by the runtime. */
 #ifndef PORT_RECOMP_REGS_H
 #define PORT_RECOMP_REGS_H
-#if defined(__ANDROID__) && defined(__aarch64__) && !defined(__ASSEMBLER__)
+#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__x86_64__)) && !defined(__ASSEMBLER__)   /* x86_64: the emulator */
 #include <stdint.h>
 #define RECOMP_REGS_SLOT 1
 #ifdef __cplusplus
@@ -51,7 +51,11 @@ RecompRegs *recomp_regs_init(void);     /* this thread's, made on first use (por
 static inline __attribute__((always_inline)) RecompRegs *recomp_regs(void)
 {
     RecompRegs *r;
+#if defined(__aarch64__)
     __asm__("mrs %0, tpidr_el0\n\tldr %0, [%0, #16]" : "=r"(r));
+#else
+    __asm__("mov %%fs:16, %0" : "=r"(r));
+#endif
 #ifndef RECOMP_REGS_READY
     if (__builtin_expect(!r, 0)) r = recomp_regs_init();
 #endif

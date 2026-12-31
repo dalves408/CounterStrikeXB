@@ -6,6 +6,8 @@
 
 void cs_mouse_init(void);    /* at start, after the settings are loaded */
 void cs_mouse_apply(void);   /* after the mouse settings change */
+int  cs_mouse_in_play(void); /* a match is being played: neither a menu nor a round's wait for a team */
+int  cs_mouse_in_menu(void); /* one of the game's own menus is open over the match (team, buy, START) */
 void cs_mouse_look(void);    /* the client's look update's entry hook (recomp_manual.c) */
 /* Outside play with mouse aim on: 1 when the left button is held (it is
  * START there), 2 the right (B). 0 in a match, where they are the key map's. */

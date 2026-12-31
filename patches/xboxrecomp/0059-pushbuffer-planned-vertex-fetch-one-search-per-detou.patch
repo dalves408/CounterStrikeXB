@@ -1,0 +1,289 @@
+From 6a7ca9d9cd82cf27c8bf238af8f53c144b9ab025 Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] pushbuffer: planned vertex fetch, one search per detour,
+ kicks answered across the ring's wrap
+
+---
+ src/kernel/nv2a_pb_exec.c | 112 +++++++++++++++++++++++++++++++-------
+ src/kernel/nv2a_pb_scan.c |  59 +++++++++++++++++---
+ 2 files changed, 144 insertions(+), 27 deletions(-)
+
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index 9a1544a..79a6b9f 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -3673,17 +3673,89 @@ static void xf_set_viewport(void)
+     s_xf_o[2] = of[2];
+ }
+ 
++/* One attribute of a program batch, its bounds checked once for all of the batch's indices. */
++enum { FETCH_FIXED, FETCH_FLOAT, FETCH_COLOR, FETCH_SHORT, FETCH_SLOW };
++typedef struct { const uint8_t *base; const VertexAttr *at; uint32_t stride, kind, n; float fixed[4]; } FetchPlan;
++
++static void fetch_plan(FetchPlan *f, uint32_t a, uint32_t max_ix)
++{
++    const VertexAttr *at = &s_gpu.attr[a];
++    uint32_t bytes;
++
++    f->at = at;
++    f->kind = FETCH_SLOW;                       /* fetch_attr, whatever the reason: it checks each vertex */
++    if (!at->size && a < NV_VERTEX_ATTRS) {     /* the current value */
++        f->kind = FETCH_FIXED;
++        memcpy(f->fixed, s_gpu.imm_attr[a], sizeof f->fixed);
++        return;
++    }
++    if (!at->size || !at->stride || (at->type != 2 && at->type != 0 && at->type != 5))
++        return;
++    bytes = attr_elem_bytes(at);
++    if (s_gpu.inline_active) {
++        if ((uint64_t)at->offset + (uint64_t)max_ix * at->stride + bytes > (uint64_t)s_gpu.inline_count * 4)
++            return;
++        f->base = (const uint8_t *)s_gpu.inline_buf + at->offset;
++    } else {
++        uint64_t span = (uint64_t)max_ix * at->stride + bytes;
++        if (!at->offset || span > 0x04000000u || !guest_span_ok(at->offset, (uint32_t)span))
++            return;
++        f->base = (const uint8_t *)xbox_GetMemoryOffset() + at->offset;
++    }
++    f->stride = at->stride;
++    f->n = at->size < 4 ? at->size : 4;
++    f->kind = at->type == 0 ? FETCH_COLOR : at->type == 5 ? FETCH_SHORT : FETCH_FLOAT;
++}
++
++static void fetch_planned(const FetchPlan *f, uint32_t ix, float out[4])
++{
++    const uint8_t *p;
++
++    if (f->kind == FETCH_FIXED) {
++        memcpy(out, f->fixed, 16);
++        return;
++    }
++    if (f->kind == FETCH_SLOW) {
++        fetch_attr(f->at, ix, out);
++        return;
++    }
++    p = f->base + (size_t)ix * f->stride;
++    if (f->kind == FETCH_COLOR) {               /* D3DCOLOR, as fetch_attr reads it */
++        out[0] = (float)p[2] / 255.0f; out[1] = (float)p[1] / 255.0f;
++        out[2] = (float)p[0] / 255.0f; out[3] = (float)p[3] / 255.0f;
++        return;
++    }
++    out[2] = 0.0f; out[3] = 1.0f;
++    if (f->kind == FETCH_SHORT) {
++        const int16_t *q = (const int16_t *)p;
++        out[0] = (float)q[0];
++        out[1] = f->n > 1 ? (float)q[1] : 0.0f;
++        if (f->n > 2) out[2] = (float)q[2];
++        if (f->n > 3) out[3] = (float)q[3];
++        return;
++    }
++    switch (f->n) {
++    case 4: memcpy(out, p, 16); break;
++    case 3: memcpy(out, p, 12); break;
++    case 2: memcpy(out, p, 8); break;
++    default: out[1] = 0.0f; memcpy(out, p, 4); break;
++    }
++}
++
+ /* Hand a program batch to the back end untransformed (nv2a_backend_register_
+  * program): each distinct vertex index's inputs fetched once, plus a triangle
+  * list over them. Returns 1 if the back end drew it. */
+ static int program_batch_to_backend(void)
+ {
+     static float (*inputs)[4];
+-    static uint32_t *tris, *cidx, *slot_of, *key, *tag, gen;
++    static uint32_t *tris, *cidx, gen;
++    static struct Seen { uint32_t tag, key, slot, unused; } *seen;     /* together, and in the order of the index: a batch's
++                                                                         * indices are neighbours, and so are their entries */
+     const uint32_t n = s_gpu.idx_count;
+     const uint32_t (*words)[4];
+     uint32_t mask, count, nin, nverts = 0, ntri = 0, i, a;
+     uint8_t order[NV2A_VSH_INPUTS];
++    FetchPlan plan[NV2A_VSH_INPUTS];
+     Nv2aProgramDraw pd;
+     Nv2aSurface surf;
+     Nv2aRenderState rs;
+@@ -3700,10 +3772,8 @@ static int program_batch_to_backend(void)
+         inputs  = (float (*)[4])malloc((size_t)NV_MAX_INDICES * NV2A_VSH_INPUTS * sizeof *inputs);
+         tris    = (uint32_t *)malloc((size_t)NV_MAX_INDICES * 3 * sizeof *tris);
+         cidx    = (uint32_t *)malloc((size_t)NV_MAX_INDICES * sizeof *cidx);
+-        slot_of = (uint32_t *)malloc(131072 * sizeof *slot_of);
+-        key     = (uint32_t *)malloc(131072 * sizeof *key);
+-        tag     = (uint32_t *)calloc(131072, sizeof *tag);
+-        if (!inputs || !tris || !cidx || !slot_of || !key || !tag) {
++        seen    = (struct Seen *)calloc(131072, sizeof *seen);
++        if (!inputs || !tris || !cidx || !seen) {
+             free(inputs); inputs = NULL;
+             return 0;
+         }
+@@ -3711,25 +3781,29 @@ static int program_batch_to_backend(void)
+     for (a = 0, nin = 0; a < NV2A_VSH_INPUTS; a++)
+         if (mask >> a & 1)
+             order[nin++] = (uint8_t)a;
+-    if (++gen == 0) { memset(tag, 0, 131072 * sizeof *tag); gen = 1; }
++    if (++gen == 0) { memset(seen, 0, 131072 * sizeof *seen); gen = 1; }
++
++    {
++        uint32_t max_ix = 0;
++        for (i = 0; i < n; i++)
++            if (s_gpu.idx[i] > max_ix)
++                max_ix = s_gpu.idx[i];
++        for (i = 0; i < nin; i++)
++            fetch_plan(&plan[i], order[i], max_ix);
++    }
+ 
+     /* Distinct indices -> compact vertex slots (open addressing). */
+     for (i = 0; i < n; i++) {
+-        uint32_t ix = s_gpu.idx[i], h = (ix * 2654435761u) >> 15, k;
+-        while (tag[h] == gen && key[h] != ix)
++        uint32_t ix = s_gpu.idx[i], h = ix & 131071u, k;
++        while (seen[h].tag == gen && seen[h].key != ix)
+             h = (h + 1) & 131071u;
+-        if (tag[h] != gen) {
++        if (seen[h].tag != gen) {
+             float (*row)[4] = &inputs[(size_t)nverts * nin];
+-            tag[h] = gen; key[h] = ix; slot_of[h] = nverts++;
+-            for (k = 0; k < nin; k++) {
+-                a = order[k];
+-                if (!s_gpu.attr[a].size && a < NV_VERTEX_ATTRS)
+-                    memcpy(row[k], s_gpu.imm_attr[a], sizeof row[k]);
+-                else
+-                    fetch_attr(&s_gpu.attr[a], ix, row[k]);
+-            }
++            seen[h].tag = gen; seen[h].key = ix; seen[h].slot = nverts++;
++            for (k = 0; k < nin; k++)
++                fetch_planned(&plan[k], ix, row[k]);
+         }
+-        cidx[i] = slot_of[h];
++        cidx[i] = seen[h].slot;
+     }
+ 
+     /* Triangles, as the hardware assembles them (odd strip triangles flipped). */
+@@ -4155,7 +4229,7 @@ static void draw_primitive(void)
+     if (!s_gpu.prim || !s_gpu.idx_count)
+         return;
+     s_gpu.draws++;
+-    if ((s_gpu.draws % 200) == 0)
++    if ((s_gpu.draws % 200) == 0 && pb_exec_verbose())   /* hundreds of lines a second in a game */
+         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
+     s_gpu.verts += s_gpu.idx_count;
+ 
+diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
+index 90b01f7..7494f48 100644
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -25,6 +25,7 @@
+ #include <stddef.h>   /* ptrdiff_t */
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ 
+ extern ptrdiff_t xbox_GetMemoryOffset(void);
+ 
+@@ -492,6 +493,28 @@ static uint32_t s_walk_put;      /* end (PUT) of the segment being walked; 0 whe
+  * with the byte bound alone). */
+ #define PB_ACK_KICKS 8u
+ static uint32_t s_walk_acks;
++static uint32_t s_ack_kicks = PB_ACK_KICKS, s_ack_every = 0x3Fu;   /* RECOMP_PB_ACK=<kicks>[,<words between looks>] */
++static uint32_t s_ackst[6];     /* RECOMP_PB_ACK_LOG=1: answered, refused for the count, the bytes, a held flip; walks; looks across the wrap */
++static int s_ack_log;
++static void pb_ack_env(void)
++{
++    static int done;
++    static time_t t0;
++    if (!done) {
++        const char *e = getenv("RECOMP_PB_ACK");
++        unsigned k = 0, n = 0;
++        done = 1;
++        s_ack_log = getenv("RECOMP_PB_ACK_LOG") != NULL;
++        if (e && sscanf(e, "%u,%u", &k, &n) >= 1) { s_ack_kicks = k; if (n) s_ack_every = n - 1u; }
++    }
++    if (s_ack_log && time(NULL) - t0 >= 10) {
++        t0 = time(NULL);
++        fprintf(stderr, "[PB-ACK] 10 s: %u walks, %u kicks answered in them; looks refused: %u for the count, %u for the bytes, %u for a flip; %u across the wrap\n",
++                s_ackst[4], s_ackst[0], s_ackst[1], s_ackst[2], s_ackst[3], s_ackst[5]);
++        memset(s_ackst, 0, sizeof s_ackst);
++    }
++    s_ackst[4]++;
++}
+ /* Where the last walk stopped on a JUMP it did not take for a detour (the ring's
+  * wrap), and that JUMP's target; 0 when it stopped otherwise. */
+ static uint32_t s_stop_at, s_stop_target;
+@@ -564,6 +587,20 @@ static int pb_detour(uint32_t target, uint32_t back, uint32_t *from, uint32_t *t
+     return 0;
+ }
+ 
++/* How far the title has submitted past the end of what is being walked. The ring wraps: a PUT below that end is past it by
++ * way of the ring's start (and a wrap's own walk has no known end: it goes to the ring's). Taken for "too far" it kept the
++ * title waiting out every walk that met the wrap. */
++static uint32_t pb_ahead(uint32_t cur)
++{
++    uint32_t end = s_walk_put > s_ring_hi ? s_ring_hi : s_walk_put;
++    if (!s_ring_lo || cur < s_ring_lo || cur > s_ring_hi + PB_ACK_AHEAD)
++        return ~0u;
++    if (cur >= end)
++        return cur - end;
++    s_ackst[5]++;
++    return (cur - s_ring_lo) + (s_ring_hi - end);
++}
++
+ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+                                 uint32_t *jumps, uint32_t *unknown)
+ {
+@@ -588,15 +625,19 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+          * a software-method NOP whose interrupt wakes it -- and no interrupt
+          * comes: it froze loading Airstrip. Not while a flip is held either:
+          * withholding the flush is how the hold paces the title. */
+-        if (s_exec_enabled && s_walk_put && s_walk_acks < PB_ACK_KICKS && (++s_seg_ack & 0xFFu) == 0) {
++        if (s_exec_enabled && s_walk_put && (s_walk_acks < s_ack_kicks || s_ack_log) && (++s_seg_ack & s_ack_every) == 0) {
+             extern int nv2a_pb_exec_flip_poll(void);
+             volatile uint32_t *pr = xbox_Nv2aRegPtr(0x800040u);
+             volatile uint32_t *wbc = xbox_Nv2aRegPtr(0x100410u);
+             uint32_t cur = pr ? (0x80000000u | (*pr & 0x0FFFFFFFu)) : 0;
+-            if (wbc && (*wbc & 0x10000u) && cur >= s_walk_put && cur - s_walk_put < PB_ACK_AHEAD
+-                    && !nv2a_pb_exec_flip_poll()) {
+-                xbox_Nv2aAckBusyBits();
+-                s_walk_acks++;
++            if (wbc && (*wbc & 0x10000u)) {
++                int why = s_walk_acks >= s_ack_kicks ? 1 : pb_ahead(cur) >= PB_ACK_AHEAD ? 2
++                        : nv2a_pb_exec_flip_poll() ? 3 : 0;
++                s_ackst[why]++;
++                if (!why) {
++                    xbox_Nv2aAckBusyBits();
++                    s_walk_acks++;
++                }
+             }
+         }
+ 
+@@ -606,15 +647,16 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+             (*jumps)++;
+             if (!in_call) {
+                 uint32_t from[PB_DETOUR_HOPS], to[PB_DETOUR_HOPS];
+-                int n, k;
+-                if (!pb_detour(0x80000000u | (target & 0x0FFFFFFFu), va, from, to, &n)
++                int n, k, found_back;
++                found_back = pb_detour(0x80000000u | (target & 0x0FFFFFFFu), va, from, to, &n);  /* once: it reads the whole buffer */
++                if (!found_back
+                         && pb_detour_stale(0x80000000u | (target & 0x0FFFFFFFu), from, to, &n)) {
+                     static unsigned stale;
+                     if (stale++ < 3 || (stale & (stale - 1)) == 0)
+                         fprintf(stderr, "[PB] recorded pushbuffer %08X returns past this run (its JUMP back rewritten for a"
+                                 " later one): run it and go on at %08X (%u so far)%c",
+                                 0x80000000u | (target & 0x0FFFFFFFu), va, stale, 10);
+-                } else if (!pb_detour(0x80000000u | (target & 0x0FFFFFFFu), va, from, to, &n)) {
++                } else if (!found_back) {
+                     static unsigned fails;
+                     if (getenv("RECOMP_PB_DETOUR_FAIL_LOG") && end_va > va && fails++ < 200) {
+                         uint32_t jat = 0, t2 = 0, tv = 0x80000000u | (target & 0x0FFFFFFFu);
+@@ -798,6 +840,7 @@ static void scan_segment(uint32_t start_va, uint32_t end_va, int learn_ring)
+     }
+     s_walk_put = end_va;
+     s_walk_acks = 0;
++    pb_ack_env();
+     {
+         extern uint32_t xbox_Nv2aDrawCount(void);
+         static int seglog = -1;
+-- 
+2.56.1.windows.1
+

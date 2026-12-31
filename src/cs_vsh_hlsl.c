@@ -121,7 +121,10 @@ static const char k_regs[] =
 static const char k_tail[] =
 "  VO o; float4 P = R[12]; float w = P.w; if (asuint(w) == 0u) w = 1.0;\n"
 "  float nx = (P.x * wx.x + wx.y) * aa.x / surf.x * 2.0 - 1.0, ny = 1.0 - (P.y * wpad.x + wpad.y) * aa.y / surf.y * 2.0;\n"
-"  float nz = min(P.z / 16777215.0, 1.0);\n"
+/* The far limit is for points in front of the camera. One behind it (w below 0) has a z above the limit by rights: held to
+ * it, the whole of a surface that runs under and past the camera came out too deep, and the floor or a step close by lost
+ * to what lies behind it. */
+"  float nz = P.z / 16777215.0; if (nz > 1.0 && w > 0.0) nz = 1.0;\n"
 "  o.pos = float4(nx * w, ny * w, nz * w, w);\n"
 "  o.c = saturate(O[3]); o.d1 = saturate(O[4]); o.t0 = O[9]; o.t1 = O[10]; o.t2 = O[11]; o.t3 = O[12];\n"
 "  o.fog = fogf(O[5].x); return o; }\n";

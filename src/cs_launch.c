@@ -58,7 +58,7 @@ recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);   /* kernel_bridge.c */
 
 static uint32_t s_hal_va;
 static int s_from_parent;
-static int s_live;
+static int s_live, s_net;
 static int s_match;                  /* a match: training, single player, System Link or Xbox Live */
 #define CS_LAUNCH_MODE_LIVE 5u
 
@@ -307,9 +307,11 @@ void cs_launch_restore(void)
      * System Link, 1 back to the menus), followed by the Live session. Read, never written. */
     s_live = MEM32(page + 4) == 0x4D530036u && MEM32(page + 0x400) == CS_LAUNCH_MODE_LIVE;
     s_match = MEM32(page + 4) == 0x4D530036u && MEM32(page + 0x400) >= 2u && MEM32(page + 0x400) <= CS_LAUNCH_MODE_LIVE;
+    s_net = s_match && MEM32(page + 0x400) >= CS_LAUNCH_MODE_LIVE - 1;       /* 4: System Link */
     if (s_live)
         fprintf(stderr, "[CS2-LAUNCH] an Xbox Live match\n");
 }
 
 int cs_launch_xbox_live_match(void) { return s_live; }
 int cs_launch_match(void) { return s_match; }
+int cs_launch_net_match(void) { return s_net; }

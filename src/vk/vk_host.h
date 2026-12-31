@@ -17,6 +17,10 @@ const char *const *vkr_desktop_instance_exts(uint32_t *n);
 int   vkr_window_surface(void *instance, void *surface_out);
 void  vkr_window_size(int *w, int *h);
 unsigned vkr_window_epoch(void);        /* changes when the surface must be made again (Android) */
+#ifdef __ANDROID__
+int   vkr_window_hold(void);            /* before drawing on the window. 0: the app is off the screen */
+void  vkr_window_release(void);
+#endif
 
 /* its menus, bottom first, premultiplied BGRA; the pictures are good until vkr_host_layers_done */
 typedef struct { int x, y, opaque; uint32_t w, h, id, version; const uint32_t *px; } VkrLayer;

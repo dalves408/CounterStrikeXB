@@ -27,7 +27,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
 #pragma comment(lib, "bcrypt.lib")
+#endif
 
 #define CS_TITLE_ID 0x4D530036u
 #define HDR_SIZE    0x88u

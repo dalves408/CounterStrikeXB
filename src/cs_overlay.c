@@ -345,9 +345,15 @@ static void draw_settings(HDC dc, int cw, int ch)
         s_row[i] = row;
         csui_option(dc, &f, &row, ITEM_LABEL[i], item_text(i), i == s_sel, &s_prev_r[i], &s_next_r[i]);
     }
+#ifdef __ANDROID__
+    snprintf(hint, sizeof hint, "Tap the arrows of a line to change it; Back closes. Saved as you go. Xbox Live is closed while"
+             " mouse aim or widescreen is on. Mouse aim also makes looking around by touch exact. Controllers and Drawn with"
+             " apply at the next start. The Controls page is for a keyboard.");
+#else
     snprintf(hint, sizeof hint, "Arrows or mouse choose and change; Tab: Controls; F1, Esc or B closes. Saved as you go."
              " Xbox Live is closed while mouse aim or widescreen is on. Controllers: Auto counts a Steam Input or"
              " DS4Windows pad once. That and Drawn with apply at the next start. Microphone: the talk key is under Controls.");
+#endif
     SetRect(&note, x + csui_px(&f, 110), y + csui_px(&f, 536), x + csui_px(&f, 850), y + csui_px(&f, 606));
     csui_note(dc, &f, &note, hint, CSUI_CREAM);
     {   /* the page dials, in the window's bottom corners */

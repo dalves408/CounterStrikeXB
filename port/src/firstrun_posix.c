@@ -50,6 +50,9 @@ static unsigned char *patch_load(size_t *n)
 {
     char p[1200], *s; const char *a = getenv("APPDIR"); unsigned char *d = NULL;
     if (a) { snprintf(p, sizeof p, "%s/usr/share/counterstrikexb/cs_tu.xbepatch", a); d = whole(p, n); }
+#ifdef __ANDROID__
+    d = whole("cs_tu.xbepatch", n);              /* in the app itself: SDL looks there for a bare name */
+#endif
     if (!d) { GetModuleFileNameA(NULL, p, sizeof p - 20); for (s = p; *s; s++) if (*s == '\\') *s = '/'; if ((s = strrchr(p, '/')) != NULL) strcpy(s + 1, "cs_tu.xbepatch"); d = whole(p, n); }
     return d;
 }
@@ -455,6 +458,11 @@ int port_first_run(const char *dest)
     SetTimer(s_w, 1, 50, NULL);
     SetFocus(s_w);
     snprintf(dir, sizeof dir, "%s/Game Files", base);
+#ifdef __ANDROID__
+    { char up[1100]; snprintf(up, sizeof up, "%s", base); if ((s = strrchr(up, '/')) != NULL) *s = 0;     /* the app's own folder, above */
+      if (find_in(up, src, sizeof src)) start(src); }
+    if (s_state == BUSY) ; else
+#endif
     if (find_in(dir, src, sizeof src) || find_in(base, src, sizeof src) || (getenv("APPIMAGE") && beside(dir, sizeof dir) && find_in(dir, src, sizeof src))) start(src);
     while (s_state != READY && s_state != GONE) {
         char p[1100];

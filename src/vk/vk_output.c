@@ -138,6 +138,9 @@ static int window_ready(void)
     return s_sc || swapchain_create();
 }
 
+#ifdef __ANDROID__
+static VkrImage *window_image(void);
+#endif
 VkrImage *vkp_begin(void)
 {
     VkResult r;
@@ -152,6 +155,16 @@ VkrImage *vkp_begin(void)
         }
         return s_cur = s_off;
     }
+#ifdef __ANDROID__
+    if (!vkr_window_hold()) return NULL;        /* until vkp_end, or below */
+    if (!(s_cur = window_image())) vkr_window_release();
+    return s_cur;
+}
+static VkrImage *window_image(void)
+{
+    VkResult r;
+    double t;
+#endif
     if (!window_ready()) return NULL;
     vkr_submit();                       /* the frame itself starts now: only what draws on the window waits for its image */
     t = vkr_t0();
@@ -211,6 +224,9 @@ void vkp_end(void)
         vkr_t1(VKR_T_PRESENT, t);
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) s_broken = 1;
         s_i = (s_i + 1) % MAX_SC;
+#ifdef __ANDROID__
+        vkr_window_release();
+#endif
     } else vkr_submit();
     if (shot) {
         const uint8_t *p = vkr_readback_map(&rb, 0);
