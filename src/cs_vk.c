@@ -176,6 +176,14 @@ static int surf_wide(const Nv2aSurface *s)
     return s_wide_k > 1.0f && (s->width == 640u * s->aa_sx || s->width == 640u) &&
            (s->height == 480u * s->aa_sy || s->height == 960u);
 }
+/* Lighter drawing (light_scene): the game draws each frame into 640x960 and squeezes it to 480 lines, its anti-aliasing.
+ * With it on that target is made half as high: half the pixels, which is most of a weak graphics chip's work. */
+static int s_light;
+static int surf_light(const Nv2aSurface *s)
+{
+    return s_light && s->height == 960u && (s->width == 640u * s->aa_sx || s->width == 640u);
+}
+static uint32_t scaled_h(const Nv2aSurface *s) { return surf_light(s) ? scaled(s->height / 2u) : scaled(s->height); }
 static uint32_t scaled_w(uint32_t v, int wide) { return wide ? (uint32_t)((float)scaled(v) * s_wide_k + 0.5f) : scaled(v); }
 
 static void rt_release(Rt *r) { vkr_image_release(r->tex); vkr_image_release(r->ms); memset(r, 0, sizeof *r); }
@@ -197,7 +205,7 @@ static Rt *get_rt(const Nv2aSurface *s)
     if (free_i < 0) { free_i = lru; rt_release(&s_rt[free_i]); }
     r = &s_rt[free_i];
     r->wide = surf_wide(s);
-    r->tw = scaled_w(s->width, r->wide); r->th = scaled(s->height);
+    r->tw = scaled_w(s->width, r->wide); r->th = scaled_h(s);
     r->tex = vkr_image_create(r->tw, r->th, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, VKR_IMG_SAMPLED | VKR_IMG_COLOR, 1);
     if (r->tex && s_msaa > 1 && !(r->ms = vkr_image_create(r->tw, r->th, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, VKR_IMG_COLOR, (uint32_t)s_msaa))) { vkr_image_release(r->tex); r->tex = NULL; }
     if (!r->tex) { memset(r, 0, sizeof *r); return NULL; }
@@ -225,7 +233,7 @@ static Ds *get_ds(const Nv2aSurface *s, uint32_t zva)
     }
     vkr_image_release(s_ds[slot].im);
     memset(&s_ds[slot], 0, sizeof s_ds[slot]);
-    s_ds[slot].im = vkr_image_create(scaled_w(s->width, surf_wide(s)), scaled(s->height), 1, 1, s_zfmt, VKR_IMG_DEPTH, (uint32_t)s_msaa);
+    s_ds[slot].im = vkr_image_create(scaled_w(s->width, surf_wide(s)), scaled_h(s), 1, 1, s_zfmt, VKR_IMG_DEPTH, (uint32_t)s_msaa);
     if (!s_ds[slot].im) return NULL;
     vkr_image_clear_depth(s_ds[slot].im, s_ds[slot].im->aspect, 0.0f, 0);
     s_ds[slot].va = PHYS(zva); s_ds[slot].w = s->width; s_ds[slot].h = s->height; s_ds[slot].used = s_frame;
@@ -488,8 +496,14 @@ static VkrImage *get_tex(const Nv2aTexture *t, int *opaque, int *mips)
     n = tex_bytes(t);
     h = (t->offset * 2654435761u ^ t->width * 40503u ^ t->height * 9973u ^ t->color) >> 20;
     if (!idx_init) { memset(idx, 0xFF, sizeof idx); idx_init = 1; }
-    if (idx[h] >= 0 && tex_matches(&s_tx[idx[h]], t)) e = &s_tx[idx[h]];
-    else {
+    for (i = 0; i < 4 && !e; i++)       /* four places a hash: two textures in one would search the table at every draw */
+        if (idx[h ^ (uint32_t)i] >= 0 && tex_matches(&s_tx[idx[h ^ (uint32_t)i]], t)) e = &s_tx[idx[h ^ (uint32_t)i]];
+    if (!e) {
+        for (i = 0; i < 3; i++) {       /* a free place, or one whose texture is gone */
+            int16_t k = idx[h ^ (uint32_t)i];
+            if (k < 0 || !s_tx[k].im || s_tx[k].used + 2 < s_frame) break;
+        }
+        h ^= (uint32_t)i;
         for (i = 0; i < MAX_TEX; i++) {
             if (tex_matches(&s_tx[i], t)) { e = &s_tx[i]; break; }
             if (!s_tx[i].im) { if (free_i < 0) free_i = i; }
@@ -537,7 +551,9 @@ static VkrImage *get_tex(const Nv2aTexture *t, int *opaque, int *mips)
 }
 
 /* ---- shaders ---- */
-static VkrShader *rc_shader(const Nv2aCombiner *rc)
+/* test: with the alpha test. Without it the shader has no discard, and a GPU may then leave out what is hidden before
+ * shading it: the same picture, and on a Mali or an Adreno a good part of the frame. */
+static VkrShader *rc_shader(const Nv2aCombiner *rc, int test)
 {
     enum { N = 512 };
     static struct { uint64_t key; VkrShader *ps; } tab[N];
@@ -545,7 +561,7 @@ static VkrShader *rc_shader(const Nv2aCombiner *rc)
     static unsigned n;
     static int init;
     static char src[64 * 1024];
-    uint64_t key = cs_rc_key(rc);
+    uint64_t key = cs_rc_key(rc) ^ (test ? 0 : 0xA5C3000000000001ull);
     unsigned h = (unsigned)(key >> 54), i;
     size_t len;
     if (!init) { memset(front, 0xFF, sizeof front); init = 1; }
@@ -555,6 +571,11 @@ static VkrShader *rc_shader(const Nv2aCombiner *rc)
     front[h] = (int16_t)n;
     tab[n].key = key;
     len = cs_rc_to_hlsl(rc, src, sizeof src);
+    if (len && !test) {
+        static const char end[] = "  return out4; }\n";
+        char *at = strstr(src, "  { int a = (int)(out4.a");
+        if (at) { memcpy(at, end, sizeof end); len = (size_t)(at - src) + sizeof end - 1; }
+    }
     st_shaders++;
     if (len) tab[n].ps = vkr_shader_cached(src, len, "combiner", "main", VKD_STAGE_PS);
     if (!tab[n].ps) LOG("combiner %016llX: no shader, its draws are left out\n", (unsigned long long)key);
@@ -603,7 +624,7 @@ static void attr(VkrDraw *d, const char *sem, uint32_t format, uint32_t offset)
     VkrVertexAttr *a;
     uint32_t i;
     for (i = 0; i < in->ninputs; i++)
-        if (!strcmp(in->inputs[i].semantic, sem)) {
+        if (in->inputs[i].semantic[4] == sem[4] && !strcmp(in->inputs[i].semantic, sem)) {
             a = &d->key.attr[d->key.nattr++];
             a->location = in->inputs[i].location; a->format = format; a->offset = offset;
             return;
@@ -629,7 +650,7 @@ static int bind_state(VkrDraw *d, const Nv2aSurface *s, const Nv2aBatch *b, Rt *
         RcCb c;
         int st;
         uint32_t k;
-        if (!(d->ps = rc_shader(rc))) return 0;
+        if (!(d->ps = rc_shader(rc, r->alpha_test_enable && r->alpha_func != 0x207))) return 0;
         memset(&c, 0, sizeof c);
         c.hdr[0] = rc->control; c.hdr[1] = rc->stage_program; c.hdr[2] = rc->final0; c.hdr[3] = rc->final1;
         c.hdr2[0] = rc->final_c0; c.hdr2[1] = rc->final_c1;
@@ -940,15 +961,15 @@ void cs_vk_settings_changed(void) { InterlockedExchange(&s_dirty, 1); }
 static void settings_apply(int first)
 {
     int scale = CS_SET_SCALE_X2[cs_settings_index(CS_SET_SCALE_X2, CS_SET_SCALES, g_cs_settings.scale_x2)];
-    int msaa, aniso = g_cs_settings.aniso < 1 ? 1 : g_cs_settings.aniso > 16 ? 16 : g_cs_settings.aniso, i;
+    int msaa, aniso = g_cs_settings.aniso < 1 ? 1 : g_cs_settings.aniso > 16 ? 16 : g_cs_settings.aniso, light = g_cs_settings.light != 0, i;
     float wide = cs_wide_factor();
     VkSampleCountFlags have = vkr.props.limits.framebufferColorSampleCounts & vkr.props.limits.framebufferDepthSampleCounts & vkr.props.limits.framebufferStencilSampleCounts;
     for (msaa = g_cs_settings.msaa > 8 ? 8 : g_cs_settings.msaa; msaa > 1 && !(have & (VkSampleCountFlags)msaa); msaa >>= 1) { }
     if (msaa < 1) msaa = 1;
-    if (scale != s_scale_x2 || msaa != s_msaa || wide != s_wide_k) {
+    if (scale != s_scale_x2 || msaa != s_msaa || wide != s_wide_k || light != s_light) {
         for (i = 0; i < MAX_RT; i++) if (s_rt[i].tex) rt_release(&s_rt[i]);
         for (i = 0; i < MAX_DS; i++) { vkr_image_release(s_ds[i].im); memset(&s_ds[i], 0, sizeof s_ds[i]); }
-        s_scale_x2 = scale; s_msaa = msaa; s_wide_k = wide;
+        s_scale_x2 = scale; s_msaa = msaa; s_wide_k = wide; s_light = light;
     }
     if (aniso != s_aniso) { memset(s_smp, 0, sizeof s_smp); s_aniso = aniso; }      /* the core keeps the old ones, by what they are */
     if ((g_cs_settings.hires != 0) != s_hires) {            /* every texture again, with or without its replacement */
@@ -958,7 +979,7 @@ static void settings_apply(int first)
     }
     vkp_set_vsync(g_cs_settings.vsync);
     if (first || s_log)
-        LOG("render scale %d%sx (%ux%u), msaa %d%s, anisotropy %d\n", s_scale_x2 / 2, s_scale_x2 & 1 ? ".5" : "", scaled(640), scaled(480), s_msaa,
+        LOG("render scale %d%sx (%ux%u%s), msaa %d%s, anisotropy %d\n", s_scale_x2 / 2, s_scale_x2 & 1 ? ".5" : "", scaled(640), scaled(480), s_light ? ", lighter" : "", s_msaa,
             msaa != g_cs_settings.msaa ? " (the most this card has)" : "", s_aniso);
 }
 

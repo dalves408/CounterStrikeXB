@@ -19,6 +19,7 @@
  *                               (FreeSync / G-Sync Compatible); elsewhere 60 is the top.
  *                               Older values (120..240, 0 = uncapped) read as 72.
  *   msaa              1, 2, 4, 8 samples
+ *   lighter_drawing   0/1       the scene at its plain height, not the Xbox's double one: for slow graphics chips (default 0)
  *   anisotropy        1, 2, 4, 8, 16
  *   hires_textures    0/1       use the BC7 texture pack when one is installed (default 1)
  *   renderer          vulkan (default), d3d11   what draws the game on Windows. Read at start: a change applies the next
@@ -54,6 +55,7 @@ typedef struct {
     int vsync;        /* 0/1 */
     int frame_rate;   /* Hz: 30, 60, 72 */
     int msaa;         /* 1, 2, 4, 8 */
+    int light;        /* 0/1: the scene at 480 lines instead of 960 */
     int aniso;        /* 1, 2, 4, 8, 16 */
     int hires;        /* 0/1: hi-res texture pack */
     int mouse_aim;    /* 0/1 ([input]) */

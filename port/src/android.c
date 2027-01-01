@@ -48,6 +48,32 @@ void port_fatal(const char *text)
     SDL_Delay(3500);
 }
 
+/* The app's folder on the SD card, or NULL (firstrun_posix.c: the game files may be there; everything else stays here). */
+const char *port_android_sd(void)
+{
+    static char sd[1024];
+    static int asked;
+    JNIEnv *e = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject a;
+    jclass c;
+    jmethodID m;
+    jstring s;
+    const char *t;
+    if (asked) return sd[0] ? sd : NULL;
+    a = (jobject)SDL_GetAndroidActivity();
+    if (!e || !a) return NULL;
+    asked = 1;
+    c = (*e)->GetObjectClass(e, a);
+    m = (*e)->GetMethodID(e, c, "sdFolder", "()Ljava/lang/String;");
+    if (m && (s = (jstring)(*e)->CallObjectMethod(e, a, m)) != NULL) {
+        if ((t = (*e)->GetStringUTFChars(e, s, NULL)) != NULL) { snprintf(sd, sizeof sd, "%s", t); (*e)->ReleaseStringUTFChars(e, s, t); }
+        (*e)->DeleteLocalRef(e, s);
+    }
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionDescribe(e); (*e)->ExceptionClear(e); }
+    (*e)->DeleteLocalRef(e, c); (*e)->DeleteLocalRef(e, a);
+    return sd[0] ? sd : NULL;
+}
+
 /* The game is over: the app goes from the list of open ones too. */
 void port_android_quit(void) { activity("quit", 0, 0, NULL); SDL_Delay(300); }
 
@@ -183,11 +209,12 @@ static void boot(void)
     setenv("CS_DATA_DIR", p, 1);
     /* what the game says, and the start's before it */
     snprintf(p, sizeof p, "%s/CounterStrikeXB/log.txt", s_ext); snprintf(o, sizeof o, "%s/CounterStrikeXB/log.old.txt", s_ext);
+#ifndef CS_RELEASE
+    {   char v[1300]; snprintf(v, sizeof v, "%s/env.txt", s_ext); env_file(v);      /* tests where adb may not read the folder: the log goes where run-as can */
+        if (getenv("CS_LOG_PRIVATE")) { snprintf(p, sizeof p, "%s/log.txt", s_int); snprintf(o, sizeof o, "%s/log.old.txt", s_int); } }
+#endif
     rename(p, o);
     if ((f = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644)) >= 0) { dup2(f, 1); dup2(f, 2); if (f > 2) close(f); }
-#ifndef CS_RELEASE
-    snprintf(p, sizeof p, "%s/env.txt", s_ext); env_file(p);
-#endif
     again_path(p, sizeof p);                    /* written a moment ago by the copy this one follows */
     if (!stat(p, &st)) { if (time(NULL) - st.st_mtime < 30) env_file(p); unlink(p); }
     snprintf(p, sizeof p, "%s/CounterStrikeXB/SaveData", s_ext); mkdir(p, 0755);

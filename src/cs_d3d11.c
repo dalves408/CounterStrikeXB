@@ -129,6 +129,14 @@ static int surf_wide(const Nv2aSurface *s)
     return s_wide_k > 1.0f && (s->width == 640u * s->aa_sx || s->width == 640u) &&
            (s->height == 480u * s->aa_sy || s->height == 960u);
 }
+/* Lighter drawing (light_scene): the game draws each frame into 640x960 and squeezes it to 480 lines, its anti-aliasing.
+ * With it on that target is made half as high: half the pixels, which is most of a weak graphics chip's work. */
+static int s_light;
+static int surf_light(const Nv2aSurface *s)
+{
+    return s_light && s->height == 960u && (s->width == 640u * s->aa_sx || s->width == 640u);
+}
+static UINT scaled_h(const Nv2aSurface *s) { return surf_light(s) ? scaled(s->height / 2u) : scaled(s->height); }
 static UINT scaled_w(uint32_t v, int wide) { return wide ? (UINT)(scaled(v) * s_wide_k + 0.5f) : scaled(v); }
 static int s_wide_trace, s_wide_trace_left;   /* RECOMP_WIDE_TRACE=N[,frame]: log N placements from that frame */
 static uint32_t s_wide_trace_at;
@@ -551,7 +559,7 @@ static Rt *get_rt(const Nv2aSurface *s)
     r = &s_rt[free_i];
     memset(&td, 0, sizeof td);
     r->wide = surf_wide(s);
-    td.Width = scaled_w(s->width, r->wide); td.Height = scaled(s->height); td.MipLevels = td.ArraySize = 1;
+    td.Width = scaled_w(s->width, r->wide); td.Height = scaled_h(s); td.MipLevels = td.ArraySize = 1;
     r->tw = td.Width; r->th = td.Height;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -564,13 +572,13 @@ static Rt *get_rt(const Nv2aSurface *s)
         td.SampleDesc.Count = 1;
     } else
         ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)r->tex, NULL, &r->rtv);
-    if (s_scale_x2 == 2 && !r->wide) {   /* the copy back to guest memory is at the title's size */
+    if (s_scale_x2 == 2 && !r->wide && !surf_light(s)) {   /* the copy back to guest memory is at the title's size */
         td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &r->stage);
     }
     r->va = PHYS(s->color_va); r->rawva = s->color_va; r->w = s->width; r->h = s->height;
     r->pitch = s->pitch; r->bpp = s->bytes_per_pixel; r->used = s_tick; r->dirty = 0; r->unresolved = 0;
-    if (!r->srv || !r->rtv || (s_scale_x2 == 2 && !r->wide && !r->stage)) { rt_release(r); return NULL; }
+    if (!r->srv || !r->rtv || (s_scale_x2 == 2 && !r->wide && !surf_light(s) && !r->stage)) { rt_release(r); return NULL; }
     if (s_log)
         fprintf(stderr, "[CS-D3D11] render target va=%08X %ux%u bpp=%u pitch=%u aa=%ux%u\n",
                 s->color_va, s->width, s->height, s->bytes_per_pixel, s->pitch, s->aa_sx, s->aa_sy);
@@ -587,7 +595,7 @@ static Ds *get_ds(const Nv2aSurface *s, uint32_t zva)
     for (i = 0; i < MAX_DS; i++) if (!s_ds[i].tex) { slot = i; break; }
     if (slot < 0) { slot = (int)(s_tick % MAX_DS); SAFE_REL(s_ds[slot].dsv); SAFE_REL(s_ds[slot].tex); }
     memset(&td, 0, sizeof td);
-    td.Width = scaled_w(s->width, surf_wide(s)); td.Height = scaled(s->height); td.MipLevels = td.ArraySize = 1;
+    td.Width = scaled_w(s->width, surf_wide(s)); td.Height = scaled_h(s); td.MipLevels = td.ArraySize = 1;
     td.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; td.SampleDesc.Count = (UINT)s_msaa; td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
     if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_ds[slot].tex))) return NULL;
@@ -1691,7 +1699,7 @@ static void cs_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &one);
         }
         box.left = (UINT)s_pick_x; box.top = (UINT)s_pick_y; box.right = box.left + 1; box.bottom = box.top + 1; box.front = 0; box.back = 1;
-        if (one && s_scale_x2 == 2 && s_msaa == 1 && box.right <= rt->w && box.bottom <= rt->h) {
+        if (one && s_scale_x2 == 2 && s_msaa == 1 && rt->th == rt->h && box.right <= rt->w && box.bottom <= rt->h) {
             ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)one, 0, 0, 0, 0, (ID3D11Resource *)rt->tex, 0, &box);
             if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)one, 0, D3D11_MAP_READ, 0, &pm))) {
                 fprintf(stderr, "[PICK]    -> pixel now %08X\n", *(const uint32_t *)pm.pData);
@@ -2414,7 +2422,7 @@ static int msaa_supported(int want)
 static void settings_apply(int first)
 {
     int scale = CS_SET_SCALE_X2[cs_settings_index(CS_SET_SCALE_X2, CS_SET_SCALES, g_cs_settings.scale_x2)];
-    int msaa = msaa_supported(g_cs_settings.msaa), aniso = g_cs_settings.aniso, i;
+    int msaa = msaa_supported(g_cs_settings.msaa), aniso = g_cs_settings.aniso, light = g_cs_settings.light != 0, i;
     if (aniso < 1) aniso = 1;
     if (aniso > 16) aniso = 16;
     float wide = cs_wide_factor();
@@ -2423,10 +2431,10 @@ static void settings_apply(int first)
         s_wide_trace = s_wide_trace_left = t ? atoi(t) : 0;
         if (t && strchr(t, ',')) s_wide_trace_at = (uint32_t)atoi(strchr(t, ',') + 1);
     }
-    if (scale != s_scale_x2 || msaa != s_msaa || wide != s_wide_k) {
+    if (scale != s_scale_x2 || msaa != s_msaa || wide != s_wide_k || light != s_light) {
         for (i = 0; i < MAX_RT; i++) if (s_rt[i].tex || s_rt[i].ms) rt_release(&s_rt[i]);
         for (i = 0; i < MAX_DS; i++) { SAFE_REL(s_ds[i].dsv); SAFE_REL(s_ds[i].tex); memset(&s_ds[i], 0, sizeof s_ds[i]); }
-        s_scale_x2 = scale; s_msaa = msaa; s_wide_k = wide;
+        s_scale_x2 = scale; s_msaa = msaa; s_wide_k = wide; s_light = light;
     }
     if (aniso != s_aniso) {
         for (i = 0; i < s_nss; i++) { ID3D11SamplerState *o = (ID3D11SamplerState *)s_ss[i].obj; SAFE_REL(o); }
@@ -2441,8 +2449,8 @@ static void settings_apply(int first)
         if (!s_hires) cs_pack_drop();
     }
     if (first || s_log)
-        fprintf(stderr, "[CS-D3D11] render scale %d%sx (%ux%u), msaa %d%s, anisotropy %d, hi-res textures %d\n",
-                s_scale_x2 / 2, (s_scale_x2 & 1) ? ".5" : "", scaled(640), scaled(480), s_msaa,
+        fprintf(stderr, "[CS-D3D11] render scale %d%sx (%ux%u%s), msaa %d%s, anisotropy %d, hi-res textures %d\n",
+                s_scale_x2 / 2, (s_scale_x2 & 1) ? ".5" : "", scaled(640), scaled(480), s_light ? ", lighter" : "", s_msaa,
                 msaa != g_cs_settings.msaa ? " (the most this card has)" : "", s_aniso, s_hires);
 }
 

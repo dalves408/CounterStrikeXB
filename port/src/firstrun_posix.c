@@ -33,8 +33,59 @@ extern HWND xbox_fb_window(void);
 static HWND s_w;
 volatile int port_first_run_open;                       /* no touch controls over this page (touch.c) */
 static CsUiFonts s_f;
-static RECT s_btn[2];
-static int s_hot = -1;
+static RECT s_btn[4];                                   /* choose, quit; on Android with an SD card: here, the card */
+static int s_hot = 0;
+#ifdef __ANDROID__
+/* ---- where the game files go: the app's folder on this device, or its folder on the SD card ----
+ * Only they: saves, settings and the shader cache stay here. on_sd.txt says they were put on a card, for the day it is
+ * not in; move.txt asks the next start to move them. */
+#include <sys/statvfs.h>
+extern const char *port_android_sd(void);
+static int s_where, s_move, s_lost;                     /* 1: the SD card */
+static char s_here[1100], s_from[1100];
+static void note_path(const char *name, char *p, size_t n) { snprintf(p, n, "%s/%s", getenv("CS_DATA_DIR"), name); }
+static int noted(const char *name) { char p[1200]; note_path(name, p, sizeof p); return !access(p, F_OK); }
+static void note(const char *name, int on) { char p[1200]; FILE *f; note_path(name, p, sizeof p); if (!on) unlink(p); else if ((f = (fopen)(p, "w"))) { (fputs)("1\n", f); fclose(f); } }
+static double room(int sd)                              /* free, in GB as shops count */
+{
+    struct statvfs v;
+    const char *d = sd ? port_android_sd() : getenv("CS_DATA_DIR");
+    return d && !statvfs(d, &v) ? (double)v.f_bavail * (double)v.f_frsize / 1e9 : 0;
+}
+static void aim(int sd)
+{
+    s_where = sd && port_android_sd();
+    if (s_where) snprintf(s_dest, sizeof s_dest, "%s/game_files", port_android_sd()); else snprintf(s_dest, sizeof s_dest, "%s", s_here);
+}
+static int on_card(const char *game) { const char *sd = port_android_sd(); return sd && !strncmp(game, sd, strlen(sd)); }
+int port_move_asked(const char *game)
+{
+    if (!noted("move.txt")) return 0;
+    note("move.txt", 0);                                /* once: a start that fails does not try for ever */
+    if (!port_android_sd()) return 0;
+    s_move = 1; s_where = !on_card(game);
+    snprintf(s_from, sizeof s_from, "%s", game);
+    return 1;
+}
+void port_move_ask(char *out, unsigned n)               /* F1 */
+{
+    extern const char *port_game_dir(void);
+    extern int cs_launch_menus(void), cs_launch_match(void);
+    static DWORD asked;
+    const char *g = port_game_dir();
+    int to = !(g && on_card(g));
+    if (!port_android_sd() || !g) { snprintf(out, n, "There is no SD card in this device."); return; }
+    if (cs_launch_match()) { snprintf(out, n, "Leave the match first, then choose this from the game's menu."); return; }
+    if (room(to) < MANIFEST_BYTES / 1e9 + 0.1) { snprintf(out, n, "There is not enough room %s: the game needs 1.7 GB, and %.1f GB is free.", to ? "on the SD card" : "on this device", room(to)); return; }
+    if (!asked || GetTickCount() - asked > 15000) {
+        asked = GetTickCount();
+        snprintf(out, n, "The game restarts and moves its files %s, which takes a few minutes. Press again to start.", to ? "to the SD card" : "back to this device");
+        return;
+    }
+    note("move.txt", 1);
+    if (!cs_launch_menus()) { note("move.txt", 0); snprintf(out, n, "The game could not restart."); }
+}
+#endif
 
 /* ---- the title update ---------------------------------------------------------------------------- */
 
@@ -340,6 +391,13 @@ int port_prepare(int argc, char **argv)
 static void start(const char *src)
 {
     pthread_t t;
+#ifdef __ANDROID__
+    if (room(s_where) < MANIFEST_BYTES / 1e9 + 0.1) {
+        snprintf(s_err, sizeof s_err, "There is not enough room %s: the game needs 1.7 GB, and %.1f GB is free.", s_where ? "on the SD card" : "on this device", room(s_where));
+        s_state = FAILED;
+        return;
+    }
+#endif
     snprintf(s_src, sizeof s_src, "%s", src);
     s_done = 0; s_state = BUSY;
     if (pthread_create(&t, NULL, copy_thread, NULL)) { s_state = FAILED; return; }
@@ -383,7 +441,26 @@ static void choose(void)                    /* on the window's thread, as SDL wa
     SDL_ShowOpenFileDialog(picked, NULL, NULL, k, 2, NULL, false);
 #endif
 }
-static void press(int b) { if (s_state == ASK || s_state == FAILED) { if (b == 0) choose(); else s_state = GONE; } }
+static int s_last = 1;                      /* the buttons there are: 0 to this */
+static void press(int b)
+{
+    if (s_state != ASK && s_state != FAILED) return;
+#ifdef __ANDROID__
+    if (b >= 2) { aim(b - 2); s_state = ASK; s_err[0] = 0; InvalidateRect(s_w, NULL, FALSE); return; }
+    if (b == 0 && s_move) { start(s_from); return; }
+#endif
+    if (b == 0) choose(); else s_state = GONE;
+}
+/* Arrows and the pad: the two at the top, the two below them. */
+static void step(int dx, int dy)
+{
+    int h = s_hot < 0 ? 0 : s_hot;
+    if (dy < 0 && s_last > 1) h |= 2;
+    if (dy > 0) h &= 1;
+    if (dx) h = (h & 2) | (dx > 0);
+    if (h > s_last) return;
+    s_hot = h; InvalidateRect(s_w, NULL, FALSE);
+}
 
 static void paint(HWND h)
 {
@@ -402,7 +479,12 @@ static void paint(HWND h)
     csui_title(dc, &s_f, &t, "Welcome");
     y = r.bottom * 30 / 100;
     SetRect(&t, m, y, w - m, y + PX(90));
-    csui_text(dc, s_f.head, CSUI_WHITE, &t, s_state == BUSY ? "Copying the game files from your disc. This happens only once."
+    csui_text(dc, s_f.head, CSUI_WHITE, &t,
+#ifdef __ANDROID__
+              s_move ? s_state != BUSY ? "The game files were not moved." : s_where ? "Moving the game files to the SD card." : "Moving the game files to this device." :
+              s_lost && s_state != BUSY ? "The game files are on an SD card that is not in this device. Put it back and start the game again, or choose your disc image to install the game once more." :
+#endif
+              s_state == BUSY ? "Copying the game files from your disc. This happens only once."
               : "Counter-Strike needs the files from your own copy of the Xbox disc (USA). Choose your disc image (.iso or .xiso). This happens only once.", DT_LEFT | DT_WORDBREAK);
     y += PX(110);
     if (s_state == BUSY) {
@@ -420,12 +502,40 @@ static void paint(HWND h)
         int bw = PX(300), g = PX(24), k = (w - 2 * bw - g) / 2;
         if (k < m) { k = m; bw = (w - 2 * m - g) / 2; }
         SetRect(&t, m, y, w - m, y + PX(60));
+        if (s_last > 1) SetRect(&t, m, r.bottom * 30 / 100 + PX(250), w - m, r.bottom * 30 / 100 + PX(320));
         if (s_state == FAILED) csui_text(dc, s_f.body, CSUI_GOLD, &t, s_err, DT_LEFT | DT_WORDBREAK);
+#ifdef __ANDROID__
+        if (s_last > 1) {
+            int i;
+            y = r.bottom * 30 / 100 + PX(104);
+            SetRect(&t, m, y, w - m, y + PX(26));
+            csui_text(dc, s_f.body, CSUI_TEXT, &t, "Install the game on:", DT_LEFT | DT_SINGLELINE);
+            for (i = 0; i < 2; i++) {
+                RECT *b = &s_btn[2 + i], d;
+                SetRect(b, k + i * (bw + g), y + PX(30), k + i * (bw + g) + bw, y + PX(74));
+                csui_slant(dc, b, PX(10), s_hot == 2 + i ? CSUI_NAVY_LIT : CSUI_NAVY, s_hot == 2 + i || s_where == i ? CSUI_GOLD : CSUI_EDGE);
+                SetRect(&d, b->left + PX(18), b->top + PX(14), b->left + PX(34), b->top + PX(30));      /* the chosen one is filled */
+                csui_slant(dc, &d, 0, s_where == i ? CSUI_GOLD : CSUI_NAVY, CSUI_GOLD);
+                snprintf(line, sizeof line, "%s (%.0f GB free)", i ? "SD card" : "This device", room(i));
+                d = *b; d.left += PX(46);
+                csui_text(dc, s_f.value, CSUI_WHITE, &d, line, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+            y += PX(28);
+        }
+#endif
         y += PX(70);
         SetRect(&s_btn[0], k, y, k + bw, y + PX(48));
         SetRect(&s_btn[1], k + bw + g, y, k + 2 * bw + g, y + PX(48));
-        csui_button(dc, &s_f, &s_btn[0], "Choose disc image", s_hot != 1);
-        csui_button(dc, &s_f, &s_btn[1], "Quit", s_hot == 1);
+        csui_button(dc, &s_f, &s_btn[0], 
+#ifdef __ANDROID__
+                    s_move ? "Try again" :
+#endif
+                    "Choose disc image", s_hot == 0);
+        csui_button(dc, &s_f, &s_btn[1],
+#ifdef __ANDROID__
+                    s_move ? "Leave them there" :
+#endif
+                    "Quit", s_hot == 1);
     }
     EndPaint(h, &ps);
 }
@@ -452,19 +562,23 @@ static LRESULT CALLBACK page_proc(HWND h, UINT m, WPARAM w, LPARAM l)
             MoveWindow(h, 0, 0, r.right, r.bottom, TRUE);
         }
         memset(&x, 0, sizeof x);
-        if (!xbox_InputHostPad(0, &x)) { int on = x.b & 0x3000; if (on && !pad) press(on & 0x1000 ? 0 : 1); pad = on; }
+        if (!xbox_InputHostPad(0, &x)) {
+            int on = x.b & 0x300F;
+            if (on && !pad) { if (on & 0x1000) press(s_hot < 0 ? 0 : s_hot); else if (on & 0x2000) press(1); else step(on & 8 ? 1 : on & 4 ? -1 : 0, on & 2 ? 1 : on & 1 ? -1 : 0); }
+            pad = on;
+        }
         /* drawn again only when something on it changed: the whole page in software is a core's work at 20 a second */
         now = s_state * 10000 + (s_state == BUSY ? (int)(s_done * 1000 / MANIFEST_BYTES) : (int)strlen(s_err));
         if (now != drawn) { drawn = now; InvalidateRect(h, NULL, FALSE); }
         return 0; }
     case WM_MOUSEMOVE:
     case WM_LBUTTONDOWN:
-        for (i = 0; i < 2; i++) if (PtInRect(&s_btn[i], p)) hot = i;
-        if (hot != s_hot) { s_hot = hot; InvalidateRect(h, NULL, FALSE); }
+        for (i = 0; i <= s_last; i++) if (PtInRect(&s_btn[i], p)) hot = i;
+        if (hot >= 0 && hot != s_hot) { s_hot = hot; InvalidateRect(h, NULL, FALSE); }
         if (m == WM_LBUTTONDOWN && hot >= 0) press(hot);
         return 0;
     case WM_KEYDOWN:
-        if (w == VK_RETURN) press(0); else if (w == VK_ESCAPE) press(1);
+        if (w == VK_RETURN) press(s_hot < 0 ? 0 : s_hot); else if (w >= VK_LEFT && w <= VK_DOWN) step(w == VK_RIGHT ? 1 : w == VK_LEFT ? -1 : 0, w == VK_DOWN ? 1 : w == VK_UP ? -1 : 0); else if (w == VK_ESCAPE) press(1);
         return 0;
     }
     return DefWindowProcA(h, m, w, l);
@@ -480,12 +594,12 @@ static int beside(char *dir, size_t n)       /* the AppImage's own folder */
 }
 
 /* On the game's thread. 1: the files are there; 0: the player gave up. */
-int port_first_run(const char *dest)
+int port_first_run(char *game, size_t n)
 {
     WNDCLASSA wc;
     char base[1100], dir[1200], src[1200], *s;
     int ok;
-    port_path(dest, s_dest, sizeof s_dest);
+    port_path(game, s_dest, sizeof s_dest);
     snprintf(base, sizeof base, "%s", s_dest);
     if ((s = strrchr(base, '/')) != NULL) *s = 0;
     csui_fonts_make(&s_f, 1.0f);
@@ -499,9 +613,16 @@ int port_first_run(const char *dest)
     SetFocus(s_w);
     snprintf(dir, sizeof dir, "%s/Game Files", base);
 #ifdef __ANDROID__
-    { char up[1100]; snprintf(up, sizeof up, "%s", base); if ((s = strrchr(up, '/')) != NULL) *s = 0;     /* the app's own folder, above */
+    snprintf(s_here, sizeof s_here, "%s/game_files", getenv("CS_DATA_DIR"));
+    s_lost = !s_move && noted("on_sd.txt");
+    if (s_move) { aim(s_where); start(s_from); }
+    else {
+        s_last = port_android_sd() ? 3 : 1;
+        aim(s_last == 3 && room(0) < MANIFEST_BYTES / 1e9 + 1);     /* this device, unless it would be full then */
+    }
+    if (s_state == ASK && !s_lost) { char up[1100]; snprintf(up, sizeof up, "%s", base); if ((s = strrchr(up, '/')) != NULL) *s = 0;     /* the app's own folder, above */
       if (find_in(up, src, sizeof src)) start(src); }
-    if (s_state == BUSY) ; else
+    if (s_state != ASK || s_lost || s_move) ; else
 #endif
     if (find_in(dir, src, sizeof src) || find_in(base, src, sizeof src) || (getenv("APPIMAGE") && beside(dir, sizeof dir) && find_in(dir, src, sizeof src))) start(src);
     while (s_state != READY && s_state != GONE) {
@@ -512,6 +633,15 @@ int port_first_run(const char *dest)
         if (p[0] && s_state != BUSY) start(p);
     }
     ok = s_state == READY;
+#ifdef __ANDROID__
+    if (ok) {
+        note("on_sd.txt", s_where);
+        if (s_move) { fprintf(stderr, "[SETUP] moved to %s\n", s_dest); port_rmtree(s_from); }
+        snprintf(game, n, "%s", s_dest);
+    } else if (s_move) ok = 1;              /* they are still where they were */
+#else
+    (void)n;
+#endif
     KillTimer(s_w, 1);
     DestroyWindow(s_w);
     port_first_run_open = 0;

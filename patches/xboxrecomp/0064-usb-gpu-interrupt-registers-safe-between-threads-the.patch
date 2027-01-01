@@ -1,0 +1,416 @@
+From df2ae7fb6224755237ec6dfce8aeab5ec5649f35 Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] usb, gpu: interrupt registers safe between threads, the
+ consumed position told during a walk, the flush answered by the title's own
+ thread
+
+---
+ src/kernel/kernel_bridge.c       |  4 ++
+ src/kernel/nv2a_pb_exec.c        |  6 +++
+ src/kernel/nv2a_pb_scan.c        | 82 +++++++++++++++++++++++++++++---
+ src/usb/ohci.c                   | 57 +++++++++++++++++-----
+ templates/runtime/recomp_types.h |  2 +
+ tools/recomp/test_direct_mmio.py | 11 +++++
+ tools/recomp/translator.py       |  5 ++
+ 7 files changed, 148 insertions(+), 19 deletions(-)
+
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index d572235..0c87932 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -2141,6 +2141,10 @@ static void bridge_KeWaitForSingleObject(void)
+                     fprintf(stderr, "  [KEWAIT] guest event %08X (type %d) still not set after 5 s (caller %08X);"
+                             " DMA PUT %08X GET %08X, flip held %d\n", object, type, BRIDGE_MEM32(g_esp - 4),
+                             put ? *put : 0, get ? *get : 0, nv2a_pb_exec_flip_poll());
++                    {   /* or it is a USB transfer that is waited for */
++                        extern void xbox_OhciReport(void);
++                        xbox_OhciReport();
++                    }
+                     if (get) {   /* where D3D patched WAIT_FOR_IDLE + NO_OPERATION(5), if it did */
+                         uint32_t g = 0x80000000u | (*get & 0x0FFFFFFFu), a, lo = g - 0x100000u, hi = g + 0x100000u;
+                         int shown = 0;
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index 67f2d84..4b4d5db 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -4772,6 +4772,12 @@ static uint32_t flip_clock(uint64_t now_ns, int *ok)
+     return c;
+ }
+ 
++/* The same question from another thread, which changes nothing. */
++int nv2a_pb_exec_flip_held(void)
++{
++    return *(volatile int *)&s_flip_hold.held;
++}
++
+ /* Once per pass of the ack loop: 1 while a flip is held. */
+ int nv2a_pb_exec_flip_poll(void)
+ {
+diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
+index 4c7ad88..8101179 100644
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -26,6 +26,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#include "kernel.h"   /* Interlocked* */
+ 
+ extern ptrdiff_t xbox_GetMemoryOffset(void);
+ 
+@@ -491,9 +492,16 @@ static uint32_t s_walk_put;      /* end (PUT) of the segment being walked; 0 whe
+  * against a fence that moves only between walks, and a title let kick more
+  * than that ahead takes the same "far behind" path (froze in game at ~55 s
+  * with the byte bound alone). */
+-#define PB_ACK_KICKS 8u
+-static uint32_t s_walk_acks;
+-static uint32_t s_ack_kicks = PB_ACK_KICKS, s_ack_every = 0x3Fu;   /* RECOMP_PB_ACK=<kicks>[,<words between looks>] */
++#define PB_ACK_KICKS 24u
++/* The walk publishes how far it has got (DMA_GET) as it goes, so the ring behind it is free again and "ahead" is counted
++ * from there: the title may be as far ahead as the ring is long, less this. Published only when a walk ended, and counted
++ * from its end, the title waited in every frame for work that was done already, and the two processors took turns: on a
++ * RK3566 a fifth of the title's time. RECOMP_PB_LIVE_GET=0: only at the end, as before. */
++#define PB_RING_SPARE 0x18000u
++static int s_live_get = 1;
++static volatile LONG s_walk_acks_;
++#define s_walk_acks ((uint32_t)s_walk_acks_)
++static uint32_t s_ack_kicks = PB_ACK_KICKS, s_ack_every = 0xFu;   /* RECOMP_PB_ACK=<kicks>[,<words between looks>] */
+ static uint32_t s_ackst[6];     /* RECOMP_PB_ACK_LOG=1: answered, refused for the count, the bytes, a held flip; walks; looks across the wrap */
+ static int s_ack_log;
+ static void pb_ack_env(void)
+@@ -505,6 +513,7 @@ static void pb_ack_env(void)
+         unsigned k = 0, n = 0;
+         done = 1;
+         s_ack_log = getenv("RECOMP_PB_ACK_LOG") != NULL;
++        { const char *l = getenv("RECOMP_PB_LIVE_GET"); s_live_get = !(l && *l == '0'); }
+         if (e && sscanf(e, "%u,%u", &k, &n) >= 1) { s_ack_kicks = k; if (n) s_ack_every = n - 1u; }
+     }
+     if (s_ack_log && time(NULL) - t0 >= 10) {
+@@ -593,6 +602,15 @@ static int pb_detour(uint32_t target, uint32_t back, uint32_t *from, uint32_t *t
+ static uint32_t pb_ahead(uint32_t cur)
+ {
+     uint32_t end = s_walk_put > s_ring_hi ? s_ring_hi : s_walk_put;
++    if (s_live_get) {
++        /* From GET, whether a walk is on or not: all that is submitted and not executed yet. Never near a whole ring: a
++         * PUT that comes round to the very address where the executor stopped reads as nothing new, and that lap is
++         * never executed. Blocks of one size, as a level load sends, do land on it (Airstrip froze loading). */
++        volatile uint32_t *gr = xbox_Nv2aRegPtr(NV2A_USER_DMA_GET);
++        uint32_t get = gr ? 0x80000000u | (*gr & 0x0FFFFFFFu) : 0;
++        if (!s_ring_lo || get < s_ring_lo || get > s_ring_hi + 0x1000u) return ~0u;
++        end = get > s_ring_hi ? s_ring_hi : get;
++    }
+     if (!s_ring_lo || cur < s_ring_lo || cur > s_ring_hi + PB_ACK_AHEAD)
+         return ~0u;
+     if (cur >= end)
+@@ -601,6 +619,36 @@ static uint32_t pb_ahead(uint32_t cur)
+     return (cur - s_ring_lo) + (s_ring_hi - end);
+ }
+ 
++static uint32_t pb_ahead_limit(void)
++{
++    uint32_t ring = s_ring_hi - s_ring_lo;
++    return s_live_get && ring > PB_ACK_AHEAD + PB_RING_SPARE ? ring - PB_RING_SPARE : PB_ACK_AHEAD;
++}
++
++/* The title has just set the PFB flush bit and is about to spin on it (the translator puts this call after the store).
++ * Within the limits the walk answers by, it is answered here and now, by the title's own thread: waiting for the
++ * executor to look between two draws was a quarter of the title's time on a slow processor. Beyond them, or with a flip
++ * held, the bit stays for the executor. RECOMP_PB_SELF_ACK=0: always the executor. */
++void xbox_Nv2aPfbFlush(void)
++{
++    extern int nv2a_pb_exec_flip_held(void);
++    static int on = -1;
++    volatile uint32_t *wbc = xbox_Nv2aRegPtr(0x100410u), *pr;
++
++    if (on < 0) {
++        const char *e = getenv("RECOMP_PB_SELF_ACK");
++        on = !(e && *e == '0');
++    }
++    if (!on || !s_exec_enabled || !s_live_get || !wbc || !(*wbc & 0x10000u)
++            || s_walk_acks >= s_ack_kicks || nv2a_pb_exec_flip_held())
++        return;
++    pr = xbox_Nv2aRegPtr(0x800040u);
++    if (!pr || pb_ahead(0x80000000u | (*pr & 0x0FFFFFFFu)) >= pb_ahead_limit())
++        return;
++    InterlockedIncrement(&s_walk_acks_);
++    InterlockedAnd((volatile LONG *)wbc, (LONG)~0x10000u);
++}
++
+ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+                                 uint32_t *jumps, uint32_t *unknown)
+ {
+@@ -625,18 +673,22 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+          * a software-method NOP whose interrupt wakes it -- and no interrupt
+          * comes: it froze loading Airstrip. Not while a flip is held either:
+          * withholding the flush is how the hold paces the title. */
+-        if (s_exec_enabled && s_walk_put && (s_walk_acks < s_ack_kicks || s_ack_log) && (++s_seg_ack & s_ack_every) == 0) {
++        if (s_exec_enabled && s_walk_put && (++s_seg_ack & s_ack_every) == 0) {
+             extern int nv2a_pb_exec_flip_poll(void);
++            if (s_live_get && !in_call && pb_in_ring(va - 4)) {   /* everything before this word has been executed */
++                volatile uint32_t *gr = xbox_Nv2aRegPtr(NV2A_USER_DMA_GET);
++                if (gr) InterlockedExchange((volatile LONG *)gr, (LONG)((va - 4) & 0x0FFFFFFFu));   /* read before it is given back */
++            }
+             volatile uint32_t *pr = xbox_Nv2aRegPtr(0x800040u);
+             volatile uint32_t *wbc = xbox_Nv2aRegPtr(0x100410u);
+             uint32_t cur = pr ? (0x80000000u | (*pr & 0x0FFFFFFFu)) : 0;
+             if (wbc && (*wbc & 0x10000u)) {
+-                int why = s_walk_acks >= s_ack_kicks ? 1 : pb_ahead(cur) >= PB_ACK_AHEAD ? 2
++                int why = s_walk_acks >= s_ack_kicks ? 1 : pb_ahead(cur) >= pb_ahead_limit() ? 2
+                         : nv2a_pb_exec_flip_poll() ? 3 : 0;
+                 s_ackst[why]++;
+                 if (!why) {
+                     xbox_Nv2aAckBusyBits();
+-                    s_walk_acks++;
++                    InterlockedIncrement(&s_walk_acks_);
+                 }
+             }
+         }
+@@ -666,6 +718,16 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+                                 va - 4, tv, found ? "found" : "not found", jat, t2, va, (int)(t2 - va),
+                                 end_va, end_va - va, 10);
+                     }
++                    if (s_ring_hi - s_ring_lo > PB_ACK_AHEAD && !pb_in_ring(0x80000000u | (target & 0x0FFFFFFFu))) {
++                        /* Out of the ring and not back: no wrap, which goes to the ring's start, but a recorded
++                         * pushbuffer whose way back is not (or no longer) written. Without it one drawing is missing;
++                         * ending here dropped the rest of the lap, its fences too, and the title waited for ever. */
++                        static unsigned lost;
++                        if (lost++ < 5 || (lost & (lost - 1)) == 0)
++                            fprintf(stderr, "[PB] recorded pushbuffer %08X does not come back to %08X: left out (%u so far)%c",
++                                    0x80000000u | (target & 0x0FFFFFFFu), va, lost, 10);
++                        continue;
++                    }
+                     s_stop_at = va - 4;
+                     s_stop_target = 0x80000000u | (target & 0x0FFFFFFFu);
+                     break;                    /* the ring: a jump ends it */
+@@ -847,7 +909,7 @@ static void scan_segment(uint32_t start_va, uint32_t end_va, int learn_ring)
+         nv2a_pb_exec_walk_begin();      /* the flip hold's vblank */
+     }
+     s_walk_put = end_va;
+-    s_walk_acks = 0;
++    InterlockedExchange(&s_walk_acks_, 0);
+     pb_ack_env();
+     {
+         extern uint32_t xbox_Nv2aDrawCount(void);
+@@ -859,7 +921,13 @@ static void scan_segment(uint32_t start_va, uint32_t end_va, int learn_ring)
+             seglog = e && *e;
+             if (seglog) { lo = (unsigned)strtoul(e, NULL, 10); hi = lo + (strchr(e, ',') ? (unsigned)strtoul(strchr(e, ',') + 1, NULL, 10) : 200u); }
+         }
++        s_stop_at = 0;
+         words = pb_walk_segment(start_va, end_va, 0, &jumps, &unknown);
++        if (s_stop_at && learn_ring) {
++            static unsigned cut;
++            if (cut++ < 5)
++                fprintf(stderr, "[PB] %08X-%08X: a JUMP at %08X to %08X ended it early%c", start_va, end_va, s_stop_at, s_stop_target, 10);
++        }
+         seg_n++;
+         if (seglog && seg_n >= lo && seg_n < hi)
+             fprintf(stderr, "[SEG] %u: %08X-%08X (%u bytes) walked %u words, %u draws, %u detours%c",
+diff --git a/src/usb/ohci.c b/src/usb/ohci.c
+index f26d9ba..ccc2084 100644
+--- a/src/usb/ohci.c
++++ b/src/usb/ohci.c
+@@ -202,6 +202,21 @@ static uint32_t *reg_of(OhciController *hc, uint32_t off)
+ 
+ /* ---- register semantics ------------------------------------------------ */
+ 
++/* The interrupt registers are changed by the controller's thread and by the
++ * driver's (ISR, DPC, a cancel) at the same time. With a plain |= and &= one
++ * change undid the other now and then: a WritebackDoneHead lost that way is a
++ * done list nobody reads, its transfers never complete, and a title that then
++ * cancels one waits for ever (Counter-Strike froze when its pads arrived). */
++static void reg_or(OhciController *hc, uint32_t off, uint32_t bits)
++{
++    InterlockedOr((volatile LONG *)&hc->reg[off / 4], (LONG)bits);
++}
++
++static void reg_clear(OhciController *hc, uint32_t off, uint32_t bits)
++{
++    InterlockedAnd((volatile LONG *)&hc->reg[off / 4], (LONG)~bits);
++}
++
+ static uint64_t ohci_read(void *dev, uint32_t off, int size)
+ {
+     OhciController *hc = (OhciController *)dev;
+@@ -290,16 +305,16 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
+                 wr32(hcca + HCCA_DONE_HEAD, 0);
+             hc->reg[HcDoneHead / 4] = 0;
+         }
+-        *r &= ~v;                       /* write 1 to clear                 */
++        reg_clear(hc, HcInterruptStatus, v);    /* write 1 to clear         */
+         hc->ack_seq++;
+         return;
+ 
+     case HcInterruptEnable:
+-        hc->reg[HcInterruptEnable / 4] |= v;
++        reg_or(hc, HcInterruptEnable, v);
+         return;
+ 
+     case HcInterruptDisable:
+-        hc->reg[HcInterruptEnable / 4] &= ~v;
++        reg_clear(hc, HcInterruptEnable, v);
+         return;
+ 
+     case HcFmNumber:
+@@ -361,7 +376,7 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
+             if (*ps & PORT_CCS)
+                 *ps |= PORT_PES;
+             *ps |= PORT_PRSC;
+-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
++            reg_or(hc, HcInterruptStatus, INTR_RHSC);
+         }
+         return;
+     }
+@@ -1157,7 +1172,7 @@ static void ohci_publish_done(OhciController *hc, uint32_t done_head)
+     if (hcca)
+         wr32(hcca + HCCA_DONE_HEAD, done_head);
+     hc->reg[HcDoneHead / 4] = done_head;
+-    hc->reg[HcInterruptStatus / 4] |= INTR_WDH;
++    reg_or(hc, HcInterruptStatus, INTR_WDH);
+ }
+ 
+ /* Both runners add to the caller's done queue rather than publishing their
+@@ -1369,7 +1384,11 @@ static void ohci_raise(OhciController *hc, uint32_t source)
+     uint32_t enable = hc->reg[HcInterruptEnable / 4];
+     int claimed;
+ 
+-    hc->reg[HcInterruptStatus / 4] |= source;
++    /* The bits are set already, where their events happened. What the driver
++     * cleared since the caller looked is not set again. */
++    source &= hc->reg[HcInterruptStatus / 4];
++    if (!source)
++        return;
+ 
+     if (!(enable & INTR_MIE) || !(enable & source))
+         return;
+@@ -1541,7 +1560,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+              * asking which port pressed Start looks at slot 0. */
+             unsigned port = plug_port();
+             hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
+-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
++            reg_or(hc, HcInterruptStatus, INTR_RHSC);
+             plugged = 1;
+             if (s_hub_mode) {
+                 s_hubs_plugged = 1;
+@@ -1580,7 +1599,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+                        && usb_gamepad_configured(s_plugged_pads - 1)) {
+                 unsigned port = (first_port + (unsigned)s_hubs_plugged) % s_ndp;
+                 hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
+-                hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
++                reg_or(hc, HcInterruptStatus, INTR_RHSC);
+                 s_addr0_dev = USB_DEV_HUB0 + s_hubs_plugged;
+                 s_hubs_plugged++;
+                 fprintf(stderr, "  [OHCI0] controller hub %d arriving on "
+@@ -1611,7 +1630,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+             if (++settle > 50) {                 /* ~1 s after the last */
+                 unsigned port = (first_port + (unsigned)s_plugged_pads) % s_ndp;
+                 hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
+-                hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
++                reg_or(hc, HcInterruptStatus, INTR_RHSC);
+                 fprintf(stderr, "  [OHCI0] pad %d arriving on port %u%c",
+                         s_plugged_pads + 1, port + 1, 10);
+                 fflush(stderr);
+@@ -1639,7 +1658,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+                     s_xblc_port = -1;
+                 } else {
+                     hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
+-                    hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
++                    reg_or(hc, HcInterruptStatus, INTR_RHSC);
+                     s_xblc_plugged = 1;
+                     s_addr0_dev = USB_DEV_XBLC;
+                     usb_xblc_start();
+@@ -1674,7 +1693,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+              * controller zeroes, so a dword write is what hardware does. */
+             if (hcca)
+                 wr32(hcca + 0x80, hc->reg[HcFmNumber / 4]);
+-            hc->reg[HcInterruptStatus / 4] |= INTR_SF;
++            reg_or(hc, HcInterruptStatus, INTR_SF);
+         }
+ 
+         /* Be the bus master. ControlListEnable in HcControl says the driver
+@@ -1696,6 +1715,18 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
+          * and is what the controller is specified to do. */
+         if (hc->reg[HcInterruptStatus / 4] & INTR_WDH)
+             goto deliver;
++        /* Nor while the list published last is still unread: its head is
++         * zeroed by the driver, or here when it acknowledges the interrupt.
++         * Said again rather than written over. */
++        if (hc->reg[HcDoneHead / 4] && hc->reg[HcHCCA / 4]
++         && rd32(hc->reg[HcHCCA / 4] + HCCA_DONE_HEAD) == hc->reg[HcDoneHead / 4]) {
++            static unsigned n;
++            if (n++ < 5)
++                fprintf(stderr, "  [OHCI%d] done list %08X unread and its interrupt gone; raised again\n",
++                        hc->index, hc->reg[HcDoneHead / 4]);
++            reg_or(hc, HcInterruptStatus, INTR_WDH);
++            goto deliver;
++        }
+ 
+         /* Isochronous packets owed since the last walk: one per elapsed
+          * millisecond, which is one per USB frame. Measured, because Sleep
+@@ -2096,10 +2127,12 @@ void xbox_OhciReport(void)
+         return;
+     for (i = 0; i < 2; i++)
+         fprintf(stderr, "  [OHCI%d] %u reads, %u writes, %u undecoded; "
+-                        "HcControl=%08X HcIntStatus=%08X port1=%08X\n",
++                        "HcControl=%08X HcIntStatus=%08X HcIntEnable=%08X done=%08X port1=%08X\n",
+                 i, s_hc[i].reads, s_hc[i].writes, s_hc[i].decode_fail,
+                 s_hc[i].reg[HcControl / 4],
+                 s_hc[i].reg[HcInterruptStatus / 4],
++                s_hc[i].reg[HcInterruptEnable / 4],
++                s_hc[i].reg[HcDoneHead / 4],
+                 s_hc[i].reg[HcRhPortStatus1 / 4]);
+     fflush(stderr);
+ }
+diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
+index 73e3e02..0a54523 100644
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -604,6 +604,8 @@ uint32_t xbox_PortIn(uint32_t port, int width);
+  * exception; anything else is a plain access. kernel/xbox_memory_layout.c. */
+ uint32_t xbox_MmioRead32(uint32_t va);
+ void     xbox_MmioWrite32(uint32_t va, uint32_t value);
++/* After a store to the NV2A's PFB flush register, which the title spins on. */
++void     xbox_Nv2aPfbFlush(void);
+ /* A store in a function that holds an APU register's address in a variable:
+  * the model for the register, memory for anything else. */
+ #define recomp_store32_mmio(va, v) \
+diff --git a/tools/recomp/test_direct_mmio.py b/tools/recomp/test_direct_mmio.py
+index f4a145c..6940e36 100644
+--- a/tools/recomp/test_direct_mmio.py
++++ b/tools/recomp/test_direct_mmio.py
+@@ -40,3 +40,14 @@ def test_store_through_a_register_pointer_asks_first():
+     assert out[1] == "    recomp_store32_mmio(ebx, edx);"
+     assert out[2] == "    MEM32(ebx + 4) = edx;"
+     assert _direct_mmio(["    MEM32(ebx) = edx;"]) == ["    MEM32(ebx) = edx;"]
++
++
++def test_the_graphics_flush_is_answered_at_once():
++    src = [
++        "    ecx = MEM32(eax + 0x100410); /* mov ecx, [eax+0x100410] */",
++        "    MEM32(eax + 0x100410) = ecx; /* mov [eax+0x100410], ecx */",
++        "    MEM32(eax + 0x100414) = ecx;",
++    ]
++    out = _direct_mmio(src)
++    assert out[1] == "    MEM32(eax + 0x100410) = ecx; xbox_Nv2aPfbFlush(); /* mov [eax+0x100410], ecx */"
++    assert [out[0], out[2]] == [src[0], src[2]]
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index beef6b4..fdebb4f 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -261,8 +261,13 @@ _MMIO_POINTER = __import__("re").compile(r" = 0xFE8[0-7][0-9A-F]{4}u;")
+ _MMIO_INDIRECT = __import__("re").compile(r"^(\s*)MEM32\((e[a-ds][xi])\) = (e[a-ds][xi]);")
+ 
+ 
++# D3D's KickOff: set bit 16 of the NV2A's 0x100410 and spin until it clears.
++_PFB_FLUSH = __import__("re").compile(r"^(\s*MEM32\(e[a-ds][xi] \+ 0x100410\) = [^;]*;)", __import__("re").I)
++
++
+ def _direct_mmio(lines):
+     out = []
++    lines = [_PFB_FLUSH.sub(r"\1 xbox_Nv2aPfbFlush();", line) for line in lines]
+     pointer = any(_MMIO_POINTER.search(line) for line in lines)
+     for line in lines:
+         if pointer:
+-- 
+2.56.1.windows.1
+

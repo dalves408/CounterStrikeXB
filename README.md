@@ -61,6 +61,9 @@ renderer (or Direct3D 11) drawing it at up to 5x the original resolution (4K).
 - **Android:** install the APK and start it. It asks for your disc image (`.iso`/`.xiso`) and copies the game files out of
   it once. The settings are the F1 button at the top of the screen, or Back. A controller works too. The phone needs
   Vulkan 1.0.3 and about 2 GB of free space.
+  With an SD card in the device you can have them on it instead (about 2 GB): press **SD card** before you choose the file.
+  Later, F1, Display, **Move the game files** takes them to the card or back. Your saves and settings always stay on the
+  device. Without its card the game says so and waits for it.
 - **RecompLauncher** (Windows and Linux): it installs the release, asks for the disc, checks it against Redump, prepares it
   and starts the game. Its Big Picture mode always starts the game fullscreen.
 
@@ -165,6 +168,7 @@ these as you play, saving them as you go:
 | Drawn with | Vulkan (default), Direct3D 11 (Windows) |
 | Frame rate cap | 30, 60 (default), 72 (on 144 Hz or FreeSync/G-Sync monitors) |
 | Anti-aliasing | off, 2x, 4x, 8x MSAA |
+| Lighter drawing | off, on: leaves out the Xbox's own edge smoothing, for slow graphics chips |
 | Anisotropic filtering | off, 2x to 16x |
 | Hi-res textures | on / off (when the pack is installed) |
 | Mouse aim, Sensitivity, Invert | see above |

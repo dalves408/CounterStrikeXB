@@ -142,6 +142,7 @@ static void page_act(CsPage *p, const CsOption *o)
         if (cs_option_is(o, "touch-reset")) { port_touch_layout_reset(); cs_page_say(p, "The touch controls are back where they were at first."); }
 #ifdef __ANDROID__
         { extern void port_android_report(char *out, unsigned n); if (cs_option_is(o, "report")) port_android_report(p->status, sizeof p->status); }
+        { extern void port_move_ask(char *out, unsigned n); if (cs_option_is(o, "move-game")) port_move_ask(p->status, sizeof p->status); }
 #endif
     }
 #endif

@@ -349,6 +349,17 @@ static void frame_stats(DWORD now, const Pl *me)
         fprintf(stderr, "[BOT] %s: %.1f fps, longest %.0f ms, %u over 33 ms, %u over 100 | %s, team %d, health %.0f, frags %.0f, alive %d friends %d enemies, at %.0f %.0f %.0f, seen %d%%\n",
                 map, n * 1000.0 / sum, worst, slow, bad, me && me->alive ? "alive" : "dead", me ? me->team : 0, me ? me->health : 0,
                 me ? me->frags : 0, a, b, me ? me->pos.x : 0, me ? me->pos.y : 0, me ? me->pos.z : 0, coverage());
+#ifdef CS_PGO_RECORD
+        {   /* port/CMakeLists.txt: what ran so far, for the profile-guided build */
+            extern void __llvm_profile_set_filename(const char *);
+            extern int __llvm_profile_write_file(void);
+            static char path[600];
+            char dir[512];
+            if (!path[0] && getenv("CS_PGO_FILE")) { snprintf(path, sizeof path, "%s", getenv("CS_PGO_FILE")); __llvm_profile_set_filename(path); }
+            if (!path[0] && cs_data_dir(dir, sizeof dir)) { snprintf(path, sizeof path, "%s/cs.profraw", dir); __llvm_profile_set_filename(path); }
+            if (path[0]) __llvm_profile_write_file();
+        }
+#endif
     }
     t10 = now; sum = worst = 0; n = slow = bad = 0;
 }

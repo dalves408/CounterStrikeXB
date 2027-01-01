@@ -1,0 +1,266 @@
+From 39344b2bf8df0e7ec677d5be374e0bdf05f8cd77 Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] apu, recomp: a straight 3D sound filter, registers at
+ negative addresses, a constant guest base
+
+---
+ src/apu/apu_state.h              | 130 ++++++++++++++++++++++---------
+ src/kernel/xbox_memory_layout.c  |  14 ++++
+ templates/runtime/recomp_types.h |   7 ++
+ tools/recomp/test_direct_mmio.py |   9 +++
+ tools/recomp/translator.py       |  14 +++-
+ 5 files changed, 138 insertions(+), 36 deletions(-)
+
+diff --git a/src/apu/apu_state.h b/src/apu/apu_state.h
+index eb33b70..11e3d3e 100644
+--- a/src/apu/apu_state.h
++++ b/src/apu/apu_state.h
+@@ -241,48 +241,108 @@ hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
+     }
+ }
+ 
+-static inline float hrtf_filter_smooth_param(float cur, float tar) {
+-    return cur + HRTF_PARAM_SMOOTH_ALPHA * (tar - cur);
+-}
+-
+-static inline void hrtf_filter_step_parameters(HrtfFilter *f) {
+-    for (int ch = 0; ch < 2; ch++) {
+-        float *cc = f->ch[ch].hrir_coeff_cur;
+-        float *ct = f->ch[ch].hrir_coeff_tar;
+-        for (int k = 0; k < HRTF_NUM_TAPS; k++) {
+-            cc[k] = hrtf_filter_smooth_param(cc[k], ct[k]);
+-        }
+-    }
+-    f->itd_cur = hrtf_filter_smooth_param(f->itd_cur, f->itd_tar);
+-}
+-
++/* Four floats at a time; plain C where there is neither NEON nor SSE. */
++#if defined(__aarch64__) || defined(_M_ARM64)
++#include <arm_neon.h>
++typedef float32x4_t hrtf_v4;
++#define HV_LOAD(p)   vld1q_f32(p)
++#define HV_STORE(p,v) vst1q_f32(p, v)
++#define HV_SET(x)    vdupq_n_f32(x)
++#define HV_ADD(a,b)  vaddq_f32(a, b)
++#define HV_SUB(a,b)  vsubq_f32(a, b)
++#define HV_MUL(a,b)  vmulq_f32(a, b)
++#elif defined(__SSE__) || defined(_M_X64)
++#include <xmmintrin.h>
++typedef __m128 hrtf_v4;
++#define HV_LOAD(p)   _mm_loadu_ps(p)
++#define HV_STORE(p,v) _mm_storeu_ps(p, v)
++#define HV_SET(x)    _mm_set1_ps(x)
++#define HV_ADD(a,b)  _mm_add_ps(a, b)
++#define HV_SUB(a,b)  _mm_sub_ps(a, b)
++#define HV_MUL(a,b)  _mm_mul_ps(a, b)
++#else
++typedef struct { float f[4]; } hrtf_v4;
++static inline hrtf_v4 HV_LOAD(const float *p) { hrtf_v4 r; memcpy(&r, p, sizeof(r)); return r; }
++static inline void HV_STORE(float *p, hrtf_v4 v) { memcpy(p, &v, sizeof(v)); }
++static inline hrtf_v4 HV_SET(float x) { hrtf_v4 r = {{x, x, x, x}}; return r; }
++static inline hrtf_v4 HV_ADD(hrtf_v4 a, hrtf_v4 b) { for (int i = 0; i < 4; i++) a.f[i] += b.f[i]; return a; }
++static inline hrtf_v4 HV_SUB(hrtf_v4 a, hrtf_v4 b) { for (int i = 0; i < 4; i++) a.f[i] -= b.f[i]; return a; }
++static inline hrtf_v4 HV_MUL(hrtf_v4 a, hrtf_v4 b) { for (int i = 0; i < 4; i++) a.f[i] *= b.f[i]; return a; }
++#endif
++
++/* A frame of both ears. The delay line is laid out straight for the frame
++ * (oldest first, the frame's input after it) and the taps are held reversed,
++ * so a tap costs no wrap-around: per sample that was 62 remainders, a whole
++ * core of a small ARM with a few dozen 3D voices.
++ *
++ * out[n] = sum c[k] * x[n - delay - k], a fractional delay blending the sums
++ * at the two whole ones. The coefficients and the delay approach their
++ * targets by HRTF_PARAM_SMOOTH_ALPHA every sample. */
+ static inline void hrtf_filter_process(HrtfFilter *f,
+                                        float in[][2],
+                                        float out[][2]) {
+-    for (int n = 0; n < HRTF_SAMPLES_PER_FRAME; n++) {
+-        hrtf_filter_step_parameters(f);
+-        for (int ch = 0; ch < 2; ch++) {
+-            float *buf = f->ch[ch].buf;
+-            float *coeff = f->ch[ch].hrir_coeff_cur;
+-            buf[f->buf_pos] = in[n][ch];
+-            float d = f->itd_cur * (ch == 0 ? +1.0f : -1.0f);
+-            if (d < 0.0f) d = 0.0f;
+-            int di = (int)d;
+-            float dfrac = d - di;
+-            float acc = 0.0f;
+-            for (int k = 0; k < HRTF_NUM_TAPS; k++) {
+-                int idx1 = (f->buf_pos - di - k + HRTF_BUFLEN) % HRTF_BUFLEN;
+-                float s = buf[idx1];
+-                if (dfrac > 0.0f) {
+-                    int idx2 = (idx1 - 1 + HRTF_BUFLEN) % HRTF_BUFLEN;
+-                    s = s * (1 - dfrac) + buf[idx2] * dfrac;
++    enum { HIST = HRTF_BUFLEN, N = HRTF_SAMPLES_PER_FRAME, W = (HRTF_NUM_TAPS + 3) & ~3 };
++    const hrtf_v4 alpha = HV_SET(HRTF_PARAM_SMOOTH_ALPHA);
++    float itd_end = f->itd_cur;
++    for (int ch = 0; ch < 2; ch++) {
++        float *buf = f->ch[ch].buf;
++        float x[3 + HIST + N];          /* x[3 + HIST + n] is the frame's sample n */
++        float cur[W], tar[W];           /* cur[W - 1 - k] is tap k; the lanes before are 0 */
++        float itd = f->itd_cur;
++        float any = 0.0f;
++        int pos = f->buf_pos;
++        x[0] = x[1] = x[2] = 0.0f;
++        memcpy(x + 3, buf + pos, (size_t)(HIST - pos) * sizeof(float));
++        memcpy(x + 3 + HIST - pos, buf, (size_t)pos * sizeof(float));
++        for (int n = 0; n < N; n++) x[3 + HIST + n] = in[n][ch];
++        for (int i = 0; i < HIST + N; i++) any += fabsf(x[3 + i]);
++        memset(cur, 0, sizeof(cur));
++        memset(tar, 0, sizeof(tar));
++        for (int k = 0; k < HRTF_NUM_TAPS; k++) {
++            cur[W - 1 - k] = f->ch[ch].hrir_coeff_cur[k];
++            tar[W - 1 - k] = f->ch[ch].hrir_coeff_tar[k];
++        }
++        for (int n = 0; n < N; n++) {
++            hrtf_v4 a = HV_SET(0.0f), b = HV_SET(0.0f);
++            float d, frac, la[4], lb[4];
++            int di;
++            itd += HRTF_PARAM_SMOOTH_ALPHA * (f->itd_tar - itd);
++            d = ch == 0 ? itd : -itd;
++            if (!(d > 0.0f)) d = 0.0f;
++            di = (int)d;
++            if (di > HRTF_MAX_DELAY_SAMPLES) di = HRTF_MAX_DELAY_SAMPLES;
++            frac = d - (float)di;
++            if (any == 0.0f) {          /* silence in, silence out: only the parameters move */
++                for (int i = 0; i < W; i += 4) {
++                    hrtf_v4 c = HV_LOAD(cur + i);
++                    HV_STORE(cur + i, HV_ADD(c, HV_MUL(alpha, HV_SUB(HV_LOAD(tar + i), c))));
+                 }
+-                acc += coeff[k] * s;
++                out[n][ch] = 0.0f;
++                continue;
++            }
++            /* the newest sample tap 0 reads, and from there back over the taps;
++             * the sum one sample further back reads x[3 + HIST + n - 73] at most */
++            const float *s = x + 3 + HIST + n - di - (W - 1);
++            for (int i = 0; i < W; i += 4) {
++                hrtf_v4 c = HV_LOAD(cur + i);
++                c = HV_ADD(c, HV_MUL(alpha, HV_SUB(HV_LOAD(tar + i), c)));
++                HV_STORE(cur + i, c);
++                a = HV_ADD(a, HV_MUL(c, HV_LOAD(s + i)));
++                b = HV_ADD(b, HV_MUL(c, HV_LOAD(s + i - 1)));
+             }
+-            out[n][ch] = acc;
++            HV_STORE(la, a);
++            HV_STORE(lb, b);
++            out[n][ch] = (la[0] + la[1] + la[2] + la[3]) * (1.0f - frac)
++                       + (lb[0] + lb[1] + lb[2] + lb[3]) * frac;
+         }
+-        f->buf_pos = (f->buf_pos + 1) % HRTF_BUFLEN;
++        for (int k = 0; k < HRTF_NUM_TAPS; k++)
++            f->ch[ch].hrir_coeff_cur[k] = cur[W - 1 - k];
++        for (int n = 0; n < N; n++)
++            buf[(pos + n) % HRTF_BUFLEN] = x[3 + HIST + n];
++        itd_end = itd;
+     }
++    f->itd_cur = itd_end;
++    f->buf_pos = (f->buf_pos + HRTF_SAMPLES_PER_FRAME) % HRTF_BUFLEN;
+ }
+ 
+ /* ============================================================
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index cbfc98e..a1b5d95 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -2802,7 +2802,13 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+             g_span_size = (size_t)1 << 32;
+             g_span_whole_window = 1;
+         }
++#ifdef RECOMP_GUEST_BASE
++        /* The generated code has this address compiled in (recomp_types.h). */
++        g_span_base = VirtualAlloc((LPVOID)(uintptr_t)RECOMP_GUEST_BASE, g_span_size,
++                                   MEM_RESERVE, PAGE_NOACCESS);
++#else
+         g_span_base = VirtualAlloc(NULL, g_span_size, MEM_RESERVE, PAGE_NOACCESS);
++#endif
+         if (g_span_base) {
+             VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
+             g_memory_base = MapViewOfFileEx(g_mapping_handle,
+@@ -2841,6 +2847,14 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+         }
+     }
+ 
++#ifdef RECOMP_GUEST_BASE
++    if (g_memory_base && (uintptr_t)g_memory_base - XBOX_MAP_START != (uintptr_t)RECOMP_GUEST_BASE) {
++        fprintf(stderr, "xbox_MemoryLayoutInit: the guest's address %p is taken\n",
++                (void *)(uintptr_t)RECOMP_GUEST_BASE);
++        UnmapViewOfFile(g_memory_base);
++        g_memory_base = NULL;
++    }
++#endif
+     if (!g_memory_base) {
+         fprintf(stderr, "xbox_MemoryLayoutInit: failed to map base view (%zu KB)\n",
+                 g_memory_size / 1024);
+diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
+index b685d31..9cb44a1 100644
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -625,7 +625,14 @@ void recomp_trace_esp(const char *name, const char *tag);
+  * uintptr_t cast preserves the overflow bits, landing us 4GB+ past
+  * our mapping and causing access violations.
+  */
++#ifdef RECOMP_GUEST_BASE
++/* The runtime maps the guest at this very address (xbox_memory_layout.c, same
++ * define): a constant costs nothing, where the variable is loaded again after
++ * every store the compiler cannot tell apart from it. */
++#define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + (uintptr_t)RECOMP_GUEST_BASE)
++#else
+ #define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + g_xbox_mem_offset)
++#endif
+ 
+ /** Read/write N bytes at a flat Xbox memory address. */
+ #define MEM8(addr)   (*(volatile uint8_t  *)XBOX_PTR(addr))
+diff --git a/tools/recomp/test_direct_mmio.py b/tools/recomp/test_direct_mmio.py
+index 8ee2a66..5c02b8f 100644
+--- a/tools/recomp/test_direct_mmio.py
++++ b/tools/recomp/test_direct_mmio.py
+@@ -19,3 +19,12 @@ def test_constants_and_other_addresses_untouched():
+         "    MEM32(0xFD600800u) = eax;",
+     ]
+     assert _direct_mmio(src) == src
++
++
++def test_negative_displacement_is_the_same_register():
++    out = _direct_mmio([
++        "    MEM32(-25033988) = MEM32(-25034736) | 1;",
++        "    MEM32(-8) = eax;",
++    ])
++    assert out[0] == "    xbox_MmioWrite32(0xFE8202FCu, xbox_MmioRead32(0xFE820010u) | 1);"
++    assert out[1] == "    MEM32(-8) = eax;"
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index 4a10318..a3587d7 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -239,14 +239,26 @@ DIRECT_MMIO = False       # set by __main__ from --direct-mmio
+ # of touching the trapped page, so it reaches the APU model without a host
+ # exception (xbox_MmioRead32/Write32 fall back to a plain access for anything
+ # not trapped). Only the plain `MEM32(0xFE8xxxxxu) = v;` and `MEM32(0xFE8xxxxxu)`
+-# read forms are rewritten; register-relative accesses still trap.
++# read forms are rewritten; register-relative accesses still trap. The address
++# is printed in hex or, from a sign-extended displacement, as a negative number
++# (MEM32(-25033988) is 0xFE8202FC): both are the same register.
+ _MMIO_STORE = __import__("re").compile(r"MEM32\((0xFE8[0-7][0-9A-Fa-f]{4})u?\) = ([^;]+);")
+ _MMIO_LOAD = __import__("re").compile(r"MEM32\((0xFE8[0-7][0-9A-Fa-f]{4})u?\)")
+ 
+ 
++_MMIO_NEG = __import__("re").compile(r"MEM32\((-\d+)\)")
++
++
++def _mmio_hex(m):
++    va = int(m.group(1)) & 0xFFFFFFFF
++    return f"MEM32(0x{va:08X}u)" if 0xFE800000 <= va < 0xFE880000 else m.group(0)
++
++
+ def _direct_mmio(lines):
+     out = []
+     for line in lines:
++        if "MEM32(-" in line:
++            line = _MMIO_NEG.sub(_mmio_hex, line)
+         if "0xFE8" not in line and "0xfe8" not in line:
+             out.append(line)
+             continue
+-- 
+2.56.1.windows.1
+

@@ -105,6 +105,15 @@ public class GameActivity extends SDLActivity {
         } catch (java.io.IOException e) { say("The report could not be saved: " + e.getMessage()); }
     }
 
+    /* The app's own folder on an SD card (no permission needed, goes with the app), or "". */
+    String sdFolder() {
+        java.io.File[] d = getExternalFilesDirs(null);
+        for (int i = 1; d != null && i < d.length; i++)
+            if (d[i] != null && android.os.Environment.isExternalStorageRemovable(d[i])
+                && android.os.Environment.MEDIA_MOUNTED.equals(android.os.Environment.getExternalStorageState(d[i]))) return d[i].getAbsolutePath();
+        return "";
+    }
+
     /* Something the player has to know when nothing can be drawn. */
     void say(final String text) {
         runOnUiThread(new Runnable() { public void run() {

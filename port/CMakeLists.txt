@@ -15,13 +15,36 @@ set(XBOXRECOMP_BUILD_D3D8 OFF CACHE BOOL "" FORCE)
 set(XBOXRECOMP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 # No fused multiply-adds: they round differently, and the consoles of a system link match must compute the same.
 add_compile_options(-ffp-contract=off -fno-strict-aliasing -fno-omit-frame-pointer -fsigned-char)
-add_compile_definitions(_GNU_SOURCE)
+# The game's memory is always mapped at this address, so the game's code has it as a constant: free in every process of
+# 64-bit Android and Linux (Java's heap is below 4 GB, programs and libraries far above).
+add_compile_definitions(_GNU_SOURCE RECOMP_GUEST_BASE=0x1000000000ull)
 if(ANDROID)      # where the game's registers are kept
     add_compile_options(-include ${CMAKE_CURRENT_SOURCE_DIR}/include/recomp_regs.h)
+    if(ANDROID_ABI STREQUAL "arm64-v8a")     # instructions in the order small in-order cores like: big ones sort them out themselves
+        add_compile_options(-mtune=cortex-a55)
+    endif()
 endif()
 option(CS_RELEASE "Player build" OFF)
 if(CS_RELEASE)
     add_compile_definitions(CS_RELEASE=1)
+endif()
+
+# Profile-guided build (Android, arm64). The game is thousands of functions of which a frame runs through a few hundred:
+# with a recorded match the compiler lays those out next to each other and their usual path in a line, which small cores
+# with small instruction caches need most.
+#   -DCS_PGO=record   a test build that writes cs.profraw in its data folder (or the file CS_PGO_FILE) every ten seconds
+#   -DCS_PGO=use      (default) built with port/android/cs.profdata, where there is one; a function that changed since is
+#                     compiled as without. Made by: llvm-profdata merge --sparse -o port/android/cs.profdata cs.profraw
+set(CS_PGO use CACHE STRING "record, use or off")
+file(GLOB CS_PROFDATA CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/android/cs.profdata)     # noticed when it is added
+if(ANDROID AND CS_PGO STREQUAL "record")
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:-fprofile-generate>)
+    add_link_options(-fprofile-generate)
+    add_compile_definitions(CS_PGO_RECORD)
+elseif(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a" AND CS_PGO STREQUAL "use" AND CS_PROFDATA)
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:-fprofile-use=${CS_PROFDATA}> $<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-out-of-date>
+                        $<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-unprofiled> -ffunction-sections)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CS_PROFDATA})
 endif()
 
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
@@ -40,6 +63,9 @@ target_compile_options(game_code PRIVATE -O2 -w -fms-extensions)
 target_compile_definitions(game_code PRIVATE RECOMP_REG_PROMOTE)
 if(ANDROID)
     target_compile_definitions(game_code PRIVATE RECOMP_REGS_READY)
+    # No stack canaries (the game's stack is its own memory), variables of this library without the detour through its
+    # address table.
+    target_compile_options(game_code PRIVATE -fno-stack-protector -fdirect-access-external-data)
 endif()
 target_include_directories(game_code PRIVATE ${CS_INCLUDES})
 

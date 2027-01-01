@@ -1,7 +1,7 @@
 {
     "xboxrecomp":  {
                        "url":  "https://github.com/sp00nznet/xboxrecomp.git",
-                       "commit":  "0c680605b966536b5df933bb5df1f8cfe3377e0f",
+                       "commit":  "df2ae7fb6224755237ec6dfce8aeab5ec5649f35",
                        "base_commit":  "343b6d8901723b37ce568b2418c5df4e1fe1d223",
                        "tag":  "v0.17.0",
                        "local_patches":  [
@@ -65,7 +65,10 @@
                                              "patches/xboxrecomp/0058-android-registers-in-a-TLS-slot-on-screen-pads-the-a.patch",
                                              "patches/xboxrecomp/0059-pushbuffer-planned-vertex-fetch-one-search-per-detou.patch",
                                              "patches/xboxrecomp/0060-platform-ExitProcess-ends-the-process-without-exit-s.patch",
-                                             "patches/xboxrecomp/0061-input-apu-a-gyro-hook-a-rumble-switch-and-the-sound-.patch"
+                                             "patches/xboxrecomp/0061-input-apu-a-gyro-hook-a-rumble-switch-and-the-sound-.patch",
+                                             "patches/xboxrecomp/0062-apu-recomp-a-straight-3D-sound-filter-registers-at-n.patch",
+                                             "patches/xboxrecomp/0063-gpu-apu-recomp-whole-runs-of-indices-and-vertices-at.patch",
+                                             "patches/xboxrecomp/0064-usb-gpu-interrupt-registers-safe-between-threads-the.patch"
                                          ],
                        "patch_identity":  "CounterStrikeXB2 \u003ccs2@local\u003e 2026-11-11T06:00:00-08:00",
                        "path":  "tools/xboxrecomp",

@@ -123,7 +123,7 @@ int vkr_old_adreno(void)
 static VkDescriptorPool dpool_new(void)
 {
     VkDescriptorPoolSize ps[] = {
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024 * 8 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1024 * 16 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024 * 8 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1024 * 8 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1024 * 16 },
         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024 * 16 }, { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1024 * 8 },
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024 * 8 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024 * 4 },
         { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1024 * 2 },
@@ -2222,8 +2222,9 @@ typedef struct Layout {
     uint64_t ids[3];
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
-    VkdShaderBinding bind[VKD_MAX_BINDINGS * 3];
+    VkdShaderBinding bind[VKD_MAX_BINDINGS * 3];    /* by binding number */
     uint32_t nbind;
+    uint32_t ndyn;              /* its uniform buffers, with dynamic offsets (sets from pools: bind_cached); 0: plain ones */
 } Layout;
 static Layout *s_layouts[256];
 
@@ -2245,10 +2246,16 @@ static Layout *make_layout(VkrShader *const sh[3], VkShaderStageFlags stages)
             if (k == l->nbind && l->nbind < VKD_MAX_BINDINGS * 3) l->bind[l->nbind++] = sh[s]->info.bindings[i];
         }
     }
+    for (i = 1; i < l->nbind; i++)          /* dynamic offsets go by binding number */
+        for (k = i; k && l->bind[k].binding < l->bind[k - 1].binding; k--) { VkdShaderBinding t = l->bind[k]; l->bind[k] = l->bind[k - 1]; l->bind[k - 1] = t; }
+    if (s_no_push > 0 && stages == VK_SHADER_STAGE_ALL_GRAPHICS) {
+        for (i = 0; i < l->nbind; i++) l->ndyn += l->bind[i].kind == VKD_DESC_UBO;
+        if (l->ndyn > 8 || l->ndyn > vkr.props.limits.maxDescriptorSetUniformBuffersDynamic) l->ndyn = 0;
+    }
     for (i = 0; i < l->nbind; i++) {
         memset(&b[i], 0, sizeof b[i]);
         b[i].binding = l->bind[i].binding;
-        b[i].descriptorType = desc_type(l->bind[i].kind);
+        b[i].descriptorType = l->ndyn && l->bind[i].kind == VKD_DESC_UBO ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : desc_type(l->bind[i].kind);
         b[i].descriptorCount = l->bind[i].count;
         b[i].stageFlags = stages;
     }
@@ -2838,6 +2845,57 @@ pending:
     return p->pipe;
 }
 
+/* What the command buffer being written holds for draws, set by prepare() alone: setting it again costs the recording
+ * thread, the driver and a small CPU's caches time at every one of a frame's 1500 draws. */
+static struct {
+    VkCommandBuffer cmd;
+    uint64_t serial;
+    VkPipeline pipe;
+    Layout *layout;             /* the pushed descriptors below are this one's */
+    VkViewport vp;
+    VkRect2D sc;
+    float blend[4];
+    uint32_t stencil;
+    union { VkDescriptorBufferInfo b; VkDescriptorImageInfo i; VkBufferView t; } desc[VKD_MAX_BINDINGS * 3];
+} held;
+
+/* A batch's sets by what is in them. With the constants' places given when a set is bound, most draws of a layout need
+ * one that exists already (same textures), instead of making and filling one for every draw. */
+#define SETS 1024
+static struct { uint64_t serial, h; Layout *l; VkDescriptorSet set; } s_sets[SETS];
+static int bind_cached(Layout *l, VkWriteDescriptorSet *w, uint32_t n)
+{
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t)(uintptr_t)l;
+    uint32_t i, nd = 0, k, dyn[8];
+    VkDescriptorSet set;
+#define MIX(v) (h = (h ^ (uint64_t)(v)) * 0xFF51AFD7ED558CCDull, h ^= h >> 32)
+    for (i = 0; i < n; i++) {
+        if (w[i].pBufferInfo) {
+            VkDescriptorBufferInfo *b = (VkDescriptorBufferInfo *)w[i].pBufferInfo;
+            if (w[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+                w[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+                dyn[nd++] = (uint32_t)b->offset;
+                b->offset = 0;
+            }
+            MIX(b->buffer); MIX(b->offset); MIX(b->range);
+        } else if (w[i].pImageInfo) { MIX(w[i].pImageInfo->sampler); MIX(w[i].pImageInfo->imageView); MIX(w[i].pImageInfo->imageLayout); }
+        else MIX(*w[i].pTexelBufferView);
+    }
+#undef MIX
+    for (k = 0; k < 4; k++) {
+        i = (uint32_t)((h >> 8) + k) & (SETS - 1);
+        if (s_sets[i].serial != g.serial) break;
+        if (s_sets[i].h == h && s_sets[i].l == l) { set = s_sets[i].set; goto bind; }
+    }
+    if (!(set = dpool_alloc(l->dsl))) return 0;
+    for (k = 0; k < n; k++) w[k].dstSet = set;
+    vkUpdateDescriptorSets(vkr.dev, n, w, 0, NULL);
+    s_sets[i].serial = g.serial; s_sets[i].h = h; s_sets[i].l = l; s_sets[i].set = set;
+bind:
+    vkCmdBindDescriptorSets(vkr_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, l->layout, 0, 1, &set, nd, dyn);
+    return 1;
+}
+
 static void push_descriptors(VkPipelineBindPoint point, Layout *l, const VkrDraw *d, VkImageView *storage,
                              VkBuffer *storage_buf)
 {
@@ -2846,6 +2904,7 @@ static void push_descriptors(VkPipelineBindPoint point, Layout *l, const VkrDraw
     VkDescriptorImageInfo ii[VKD_MAX_BINDINGS * 3];
     VkBufferView tv[VKD_MAX_BINDINGS * 3];
     uint32_t i, n = 0;
+    memset(ii, 0, sizeof ii[0] * l->nbind);     /* its padding is compared below */
     for (i = 0; i < l->nbind; i++) {
         uint32_t b = l->bind[i].binding, stage, reg;
         if (point == VK_PIPELINE_BIND_POINT_COMPUTE) { stage = VKD_STAGE_CS; reg = b; }
@@ -2871,6 +2930,7 @@ static void push_descriptors(VkPipelineBindPoint point, Layout *l, const VkrDraw
             uint32_t s = reg - VKD_BIND_S;
             ii[n].sampler = s < 8 && d->smp[stage][s] ? d->smp[stage][s] : g.dummy_sampler;
             ii[n].imageView = VK_NULL_HANDLE;
+            ii[n].imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             w[n].pImageInfo = &ii[n];
             break;
         }
@@ -2921,12 +2981,32 @@ static void push_descriptors(VkPipelineBindPoint point, Layout *l, const VkrDraw
     }
     if (!n) return;
     if (s_no_push > 0) {
-        VkDescriptorSet set = dpool_alloc(l->dsl);
-        if (!set) return;
+        VkDescriptorSet set;
+        if (l->ndyn) { bind_cached(l, w, n); return; }
+        if (!(set = dpool_alloc(l->dsl))) return;
         for (i = 0; i < n; i++) w[i].dstSet = set;
         vkUpdateDescriptorSets(vkr.dev, n, w, 0, NULL);
         vkCmdBindDescriptorSets(vkr_cmd(), point, l->layout, 0, 1, &set, 0, NULL);
         return;
+    }
+    if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {     /* only the ones that differ from the last draw's */
+        uint32_t k = 0;
+        int same = held.layout == l;
+        for (i = 0; i < n; i++) {
+            size_t z;
+            const void *v;
+            unsigned char u[sizeof held.desc[0]];
+            memset(u, 0, sizeof u);
+            if (w[i].pBufferInfo) { v = w[i].pBufferInfo; z = sizeof(VkDescriptorBufferInfo); }
+            else if (w[i].pImageInfo) { v = w[i].pImageInfo; z = sizeof(VkDescriptorImageInfo); }
+            else { v = w[i].pTexelBufferView; z = sizeof(VkBufferView); }
+            memcpy(u, v, z);
+            if (same && !memcmp(&held.desc[i], u, sizeof u)) continue;
+            memcpy(&held.desc[i], u, sizeof u);
+            w[k++] = w[i];
+        }
+        held.layout = l;
+        if (!(n = k)) return;
     }
     g.push_desc(vkr_cmd(), point, l->layout, 0, n, w);
 }
@@ -3051,14 +3131,15 @@ static int prepare(VkrDraw *d)
         p = get_pipeline(&d->key, sh, l, redrawn());
     if (!p || !begin_pass()) return 0;
     c = vkr_cmd();
-    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    if (held.cmd != c || held.serial != g.serial) { memset(&held, 0, sizeof held); held.cmd = c; held.serial = g.serial; held.stencil = ~0u; held.blend[0] = -1.0f; held.sc.offset.x = -1; }
+    if (held.pipe != p) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, p); held.pipe = p; }
     push_descriptors(VK_PIPELINE_BIND_POINT_GRAPHICS, l, d, NULL, NULL);
     /* D3D/NV2A y points down from the viewport's top: a negative height gives Vulkan the same */
     vp = d->viewport;
     if (vp.width <= 0 || vp.height <= 0) { vp.x = 0; vp.y = 0; vp.width = (float)pass.w; vp.height = (float)pass.h; vp.minDepth = 0; vp.maxDepth = 1; }
     vp.y += vp.height;
     vp.height = -vp.height;
-    vkCmdSetViewport(c, 0, 1, &vp);
+    if (memcmp(&held.vp, &vp, sizeof vp)) { vkCmdSetViewport(c, 0, 1, &vp); held.vp = vp; }
     sc = d->scissor;
     if (!sc.extent.width || !sc.extent.height) {
         if (d->scissor.extent.width == 0 && d->scissor.extent.height == 0 && (d->scissor.offset.x || d->scissor.offset.y)) {
@@ -3069,9 +3150,9 @@ static int prepare(VkrDraw *d)
     if (sc.offset.y < 0) { sc.extent.height = (int32_t)sc.extent.height + sc.offset.y > 0 ? sc.extent.height + sc.offset.y : 0; sc.offset.y = 0; }
     if (sc.offset.x + sc.extent.width > pass.w) sc.extent.width = sc.offset.x < (int32_t)pass.w ? pass.w - sc.offset.x : 0;
     if (sc.offset.y + sc.extent.height > pass.h) sc.extent.height = sc.offset.y < (int32_t)pass.h ? pass.h - sc.offset.y : 0;
-    vkCmdSetScissor(c, 0, 1, &sc);
-    vkCmdSetBlendConstants(c, d->blend_const);
-    vkCmdSetStencilReference(c, VK_STENCIL_FACE_FRONT_AND_BACK, d->stencil_ref);
+    if (memcmp(&held.sc, &sc, sizeof sc)) { vkCmdSetScissor(c, 0, 1, &sc); held.sc = sc; }
+    if (memcmp(held.blend, d->blend_const, sizeof held.blend)) { vkCmdSetBlendConstants(c, d->blend_const); memcpy(held.blend, d->blend_const, sizeof held.blend); }
+    if (held.stencil != d->stencil_ref) { vkCmdSetStencilReference(c, VK_STENCIL_FACE_FRONT_AND_BACK, d->stencil_ref); held.stencil = d->stencil_ref; }
     for (i = 0; i < 16; i++)
         if (d->vb[i]) vkCmdBindVertexBuffers(c, i, 1, &d->vb[i], &d->vb_off[i]);
     st.draws++;

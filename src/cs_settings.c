@@ -257,9 +257,9 @@ void cs_settings_startup(void)
             fprintf(stderr, "[CS-SET] system link with xemu\n");
         }
     }
-    fprintf(stderr, "[CS-SET] scale %d%sx, fullscreen %d, stretch %d, vsync %d, frame rate %d, msaa %d, aniso %d, hi-res textures %d\n",
+    fprintf(stderr, "[CS-SET] scale %d%sx, fullscreen %d, stretch %d, vsync %d, frame rate %d, msaa %d, lighter %d, aniso %d, hi-res textures %d\n",
             g_cs_settings.scale_x2 / 2, (g_cs_settings.scale_x2 & 1) ? ".5" : "", g_cs_settings.fullscreen, g_cs_settings.stretch, g_cs_settings.vsync,
-            g_cs_settings.frame_rate, g_cs_settings.msaa, g_cs_settings.aniso, g_cs_settings.hires);
+            g_cs_settings.frame_rate, g_cs_settings.msaa, g_cs_settings.light, g_cs_settings.aniso, g_cs_settings.hires);
 }
 
 /* ---- the frame-rate top for a monitor --------------------------------------------------------- */

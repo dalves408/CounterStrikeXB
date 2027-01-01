@@ -78,12 +78,42 @@ static int chain(char *o, int n, int k, uintptr_t pc, uintptr_t fp, uintptr_t sp
 
 /* Hardware registers are answered by their faults; any other fault is a crash, reported and then left to the system. */
 static __thread int t_in_report;
+#ifndef CS_RELEASE
+/* CS_FAULT_STAT=1: which hardware registers the game touches, and how often (each touch is a fault) */
+static int s_fstat = -1;
+static void count_fault(uint32_t va)
+{
+    static struct { uint32_t va; unsigned n; } t[256];
+    static unsigned total; static struct timespec t0;
+    unsigned h = (va >> 2) * 2654435761u >> 24, i, j;
+    for (i = 0; i < 256 && t[(h + i) & 255].va && t[(h + i) & 255].va != va; i++) { }
+    if (i < 256) { t[(h + i) & 255].va = va; t[(h + i) & 255].n++; }
+    if (!total++) clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (total % 100000 == 0) {
+        struct timespec n; clock_gettime(CLOCK_MONOTONIC, &n);
+        fprintf(stderr, "[FAULTS] 100000 in %.1f s:", (double)(n.tv_sec - t0.tv_sec) + (double)(n.tv_nsec - t0.tv_nsec) * 1e-9);
+        t0 = n;
+        for (j = 0; j < 14; j++) {
+            unsigned b = 0;
+            for (i = 1; i < 256; i++) if (t[i].n > t[b].n) b = i;
+            if (!t[b].n) break;
+            fprintf(stderr, " %08X x%u", t[b].va, t[b].n); t[b].n = 0;
+        }
+        fprintf(stderr, "\n");
+        memset(t, 0, sizeof t);
+    }
+}
+#endif
 static void on_fault(int sig, siginfo_t *si, void *ucv)
 {
     int e = errno, i, k = 0;
     char line[1400];
     uintptr_t pc, fp, sp;
     Dl_info di;
+#ifndef CS_RELEASE
+    if (s_fstat < 0) s_fstat = getenv("CS_FAULT_STAT") != NULL;
+    if (s_fstat && !t_in_report) count_fault((uint32_t)((uintptr_t)si->si_addr - (uintptr_t)g_xbox_mem_offset));
+#endif
     if (!t_in_report && (sig == SIGSEGV || sig == SIGBUS) && xbox_PosixMmioFault(ucv, (uintptr_t)si->si_addr)) { errno = e; return; }
     if (!t_in_report) {
         t_in_report = 1;
@@ -176,13 +206,19 @@ static int guest_main(void)
     cs_keys_startup();
     cs_settings_startup();
     if (!x) {                                       /* the first start: from the player's disc image */
-        extern int port_first_run(const char *dest);
+        extern int port_first_run(char *game, size_t n);
         const char *h = getenv("RECOMP_HEADLESS");
         if (h && *h && *h != '0') { port_fatal("The game files are missing."); return 1; }
         snprintf(s_game, sizeof s_game, "%s/game_files", getenv("CS_DATA_DIR"));
-        if (!port_first_run(s_game) || !load_xbe(s_game)) return 1;
+        if (!port_first_run(s_game, sizeof s_game) || !load_xbe(s_game)) return 1;
         x = (const uint8_t *)s_xbe;
     }
+#ifdef __ANDROID__
+    else {                                          /* to the SD card or back, asked for in F1 */
+        extern int port_move_asked(const char *game), port_first_run(char *game, size_t n);
+        if (port_move_asked(s_game) && !port_first_run(s_game, sizeof s_game)) return 1;
+    }
+#endif
     base = s_xbe_size >= 0x180 ? *(const uint32_t *)(x + 0x104) : 0;
     cert = s_xbe_size >= 0x180 ? *(const uint32_t *)(x + 0x118) - base : 0;
     ver = cert && cert + 0xB0 <= s_xbe_size ? *(const uint32_t *)(x + cert + 0xAC) : 0;
@@ -321,6 +357,10 @@ int cs_port_main(int argc, char **argv)
     if (!s_xbe) { snprintf(s_game, sizeof s_game, "game_files"); load_xbe(s_game); }
 
     if (!s_xbe) { snprintf(s_game, sizeof s_game, "%s/game_files", getenv("CS_DATA_DIR")); load_xbe(s_game); }
+#ifdef __ANDROID__
+    { extern const char *port_android_sd(void); if (!s_xbe && port_android_sd()) { snprintf(s_game, sizeof s_game, "%s/game_files", port_android_sd()); load_xbe(s_game); } }
+    if (s_xbe) fprintf(stderr, "[ANDROID] game files: %s\n", s_game);
+#endif
 
     if (h && *h && *h != '0') return guest_main();
     return port_window_main(guest_main);
