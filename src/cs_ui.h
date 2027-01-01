@@ -16,15 +16,21 @@ typedef struct {
     HFONT title, head, body, fine, value;
 } CsUiFonts;
 
-/* The manual's palette. */
-#define CSUI_NAVY      RGB(10, 26, 56)     /* label boxes */
-#define CSUI_NAVY_LIT  RGB(24, 56, 104)    /* the selected one */
-#define CSUI_EDGE      RGB(132, 166, 206)  /* their pale edge */
-#define CSUI_GOLD      RGB(226, 198, 42)   /* rules, leader lines, arrows */
-#define CSUI_WHITE     RGB(244, 246, 250)
-#define CSUI_TEXT      RGB(220, 228, 238)
-#define CSUI_CREAM     RGB(240, 232, 176)  /* the note boxes' text */
-#define CSUI_DIM       RGB(140, 162, 192)
+/* The manual's palette, or the same page on light paper (csui_light: Setup and the settings program on Linux, where the
+ * desktop is light). */
+enum { P_NAVY, P_NAVY_LIT, P_EDGE, P_GOLD, P_WHITE, P_TEXT, P_CREAM, P_DIM, P_TOP, P_MID, P_BOT, P_GRID, P_RING, P_OUTLINE,
+       P_ROW, P_SLOT, P_LISTEN, P_RULE, P_COLORS };
+extern const COLORREF *csui_palette;
+void csui_light(int on);
+#define CSUI_NAVY      csui_palette[P_NAVY]       /* label boxes */
+#define CSUI_NAVY_LIT  csui_palette[P_NAVY_LIT]   /* the selected one */
+#define CSUI_EDGE      csui_palette[P_EDGE]       /* their pale edge */
+#define CSUI_GOLD      csui_palette[P_GOLD]       /* rules, leader lines, arrows */
+#define CSUI_WHITE     csui_palette[P_WHITE]
+#define CSUI_TEXT      csui_palette[P_TEXT]
+#define CSUI_CREAM     csui_palette[P_CREAM]      /* the note boxes' text */
+#define CSUI_DIM       csui_palette[P_DIM]
+#define CSUI_ROW       csui_palette[P_ROW]        /* a key row's edge */
 
 void csui_fonts_make(CsUiFonts *f, float scale);
 void csui_fonts_free(CsUiFonts *f);

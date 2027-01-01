@@ -1,1 +1,4 @@
 patches/** -text
+
+# Run by Linux
+*.sh text eol=lf

@@ -91,6 +91,20 @@ public class GameActivity extends SDLActivity {
 
     void quit() { runOnUiThread(new Runnable() { public void run() { finishAndRemoveTask(); } }); }
 
+    /* A problem report (android.c) from the app's own folder to Downloads, where the player can pick it up. */
+    void report(String path) {
+        android.content.ContentValues v = new android.content.ContentValues();
+        v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "CounterStrikeXB-report.txt");
+        v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+        v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
+        android.net.Uri u = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+        if (u == null) { say("The report could not be saved."); return; }
+        try (java.io.InputStream in = new java.io.FileInputStream(path); java.io.OutputStream out = getContentResolver().openOutputStream(u)) {
+            byte[] b = new byte[65536];
+            for (int n; (n = in.read(b)) > 0; ) out.write(b, 0, n);
+        } catch (java.io.IOException e) { say("The report could not be saved: " + e.getMessage()); }
+    }
+
     /* Something the player has to know when nothing can be drawn. */
     void say(final String text) {
         runOnUiThread(new Runnable() { public void run() {

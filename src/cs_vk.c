@@ -155,16 +155,10 @@ const char *vkr_data_dir(void)
         if (e && *e) snprintf(d, sizeof d, "%s", e);
         else {
 #ifdef _WIN32
-            if (cs_settings_path("shader-cache", d, sizeof d, 1)) CreateDirectoryA(d, NULL); else d[0] = 0;
+            if (cs_settings_path("cache", d, sizeof d, 1)) CreateDirectoryA(d, NULL); else d[0] = 0;
 #else
-            const char *r = getenv("CS_SAVE_ROOT"), *x = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
-            if (r && *r) snprintf(d, sizeof d, "%s/shader-cache", r);
-            else {
-                if (x && *x) snprintf(d, sizeof d, "%s", x); else snprintf(d, sizeof d, "%s/.cache", h ? h : ".");
-                mkdir(d, 0755);
-                strncat(d, "/counterstrikexb", sizeof d - strlen(d) - 1);
-            }
-            mkdir(d, 0755);
+            const char *r = getenv("CS_DATA_DIR");
+            if (r && *r) { snprintf(d, sizeof d, "%s/cache", r); mkdir(d, 0755); }
 #endif
         }
     }
@@ -926,7 +920,8 @@ static void vk_flip(void)
     static double last;
     double now = cs_now_ms();
     if (!s_inited || s_failed) return;
-    s_frame++; st_flips++;
+    s_frame++; st_flips++; cs_frames_shown++;
+    if (s_frame == 30) cs_overlay_start();
     s_play = s_play_n > 40; s_play_n = 0;
     if (s_log && now - last >= 2000.0) {
         LOG("frame %u: %.0f a second, per frame %u draws (%u by vertex program), %u triangles; %u textures and %u shaders made, %u draws left out, GPU %.1f ms; waited %.1f ms for the card, %.1f for a window image, %.1f to show it\n", s_frame,
@@ -998,7 +993,7 @@ static void quad(VkrImage *im, float x, float y, float w, float h, float W, floa
 }
 
 #ifdef __ANDROID__
-#define LAYERS 48          /* the touch controls, let go and pressed (port/src/touch.c) */
+#define LAYERS 72          /* the touch controls, let go and pressed (port/src/touch.c) */
 #else
 #define LAYERS 16
 #endif

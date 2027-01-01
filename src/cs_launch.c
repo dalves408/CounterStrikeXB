@@ -195,6 +195,20 @@ static int cs_relaunch_with(const uint8_t *buf)
     return 1;
 }
 
+int cs_launch_menus(void)
+{
+    static const char self_path[] = "\\Device\\CdRom0;default.xbe";
+    uint8_t buf[CS_LAUNCH_PAGE_SIZE];
+    memset(buf, 0, sizeof buf);
+    *(uint32_t *)(buf + 0) = CS_LDT_FROM_DASHBOARD;
+    *(uint32_t *)(buf + 4) = 0x4D530036u;
+    memcpy(buf + 8, self_path, sizeof self_path);
+    if (!cs_relaunch_with(buf)) return 0;
+    cs_diag_flush();
+    ExitProcess(0);
+    return 1;
+}
+
 static void cs_HalReturnToFirmware(void)
 {
     uint32_t routine = MEM32(g_esp + 4);

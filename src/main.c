@@ -353,19 +353,18 @@ static void player_setup(void)
         snprintf(name, sizeof name, "%.*s", (int)(strchr(*e, '=') - *e), *e);
         _putenv_s(name, "");
     }
-    if (!GetEnvironmentVariableA("LOCALAPPDATA", base, sizeof base) || strlen(base) > MAX_PATH - 60)
+    if (!cs_data_dir(base, sizeof base) || strlen(base) > MAX_PATH - 44)
         strcpy(base, ".");
-    snprintf(path, sizeof path, "%s\\CounterStrikeXB", base);
-    CreateDirectoryA(path, NULL);
-    cs_diag_log_start(path);            /* from here on everything printed is also in CounterStrikeXB\logs */
-    snprintf(path, sizeof path, "%s\\CounterStrikeXB\\SaveData", base);
+    CreateDirectoryA(base, NULL);
+    cs_diag_log_start(base);            /* from here on everything printed is also in its logs folder */
+    snprintf(path, sizeof path, "%s\\SaveData", base);
     CreateDirectoryA(path, NULL);
     _putenv_s("CS_SAVE_ROOT", path);
     _putenv_s("RECOMP_SAVE_DIR", path);
     /* The drive's config sectors (network settings, Xbox Live accounts) live
      * beside settings.ini, not in the save folder: the toolkit emulates the
      * raw disk in memory and keeps only these 4 KB (kernel_vdisk.c). */
-    snprintf(path, sizeof path, "%s\\CounterStrikeXB\\drive_config.bin", base);
+    snprintf(path, sizeof path, "%s\\drive_config.bin", base);
     _putenv_s("RECOMP_DISK_CONFIG", path);
 }
 #endif

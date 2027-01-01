@@ -1,0 +1,173 @@
+From 0c680605b966536b5df933bb5df1f8cfe3377e0f Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] input, apu: a gyro hook, a rumble switch and the sound's
+ volume
+
+xbox_pad_motion gets the first controller's gyro and accelerometer while
+xbox_pad_motion_wanted says so (SDL3 gamepad sensors); xbox_rumble_off keeps
+the motors still; apu_output_volume scales the mixed sound.
+---
+ src/apu/apu.h         |  3 +++
+ src/apu/apu_core.c    | 13 +++++++++++++
+ src/input/sdl3_pads.c | 44 ++++++++++++++++++++++++++++++++++++++++++-
+ src/input/sdl3_pads.h |  7 +++++++
+ 4 files changed, 66 insertions(+), 1 deletion(-)
+
+diff --git a/src/apu/apu.h b/src/apu/apu.h
+index ef3c813..47f2c75 100644
+--- a/src/apu/apu.h
++++ b/src/apu/apu.h
+@@ -18,6 +18,9 @@ typedef struct MCPXAPUState MCPXAPUState;
+  * Returns the APU state, or NULL on failure. */
+ MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr);
+ 
++/* The sound's volume, 0 to 100 percent of the console's (100 at first); a change is heard at once. */
++extern volatile int apu_output_volume;
++
+ /* Shut down and free the APU state. */
+ void mcpx_apu_shutdown(MCPXAPUState *d);
+ 
+diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
+index c0d50e6..4b436ed 100644
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -26,6 +26,9 @@
+ #include "fpconv.h"
+ #include "../kernel/xbox_memory_layout.h"   /* XBOX_WORKER_STACK_TOP */
+ 
++/* The sound's volume, in percent (a program's settings). */
++volatile int apu_output_volume = 100;
++
+ /* ============================================================
+  * Globals
+  * ============================================================ */
+@@ -910,6 +913,16 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
+         mixer_render(extra, MIXER_FRAME_SAMPLES);
+         mix_into(period, (const int16_t (*)[2])extra, MIXER_FRAME_SAMPLES);
+     }
++    {   /* the player's volume, reached a step a period so a change is not heard as a click */
++        static int at = -1;
++        int want = apu_output_volume < 0 ? 0 : apu_output_volume > 100 ? 100 : apu_output_volume;
++        int16_t *s = (int16_t *)period;
++        if (at < 0) at = want;
++        if (at < want) at = at + 5 > want ? want : at + 5;
++        else if (at > want) at = at - 5 < want ? want : at - 5;
++        if (at != 100)
++            for (int i = 0; i < MIXER_FRAME_SAMPLES * 2; i++) s[i] = (int16_t)(s[i] * at / 100);
++    }
+ 
+     /* A period dropped while pacing is stalled never reaches the device,
+      * so it stays out of the dump too. */
+diff --git a/src/input/sdl3_pads.c b/src/input/sdl3_pads.c
+index 4ed0edb..fa20de3 100644
+--- a/src/input/sdl3_pads.c
++++ b/src/input/sdl3_pads.c
+@@ -52,6 +52,8 @@ typedef struct {
+     WORD prev_buttons;
+     DWORD edge_at[16];          /* when each button went down: until checked (0: none), or on an Xbox pad the last time */
+     int match[MAX_SDL], miss;
++    int motion;                 /* its sensors are on; -1: it has none */
++    Uint64 motion_at;
+ } Pad;
+ 
+ #define MIRROR_WINDOW_MS 120
+@@ -78,6 +80,10 @@ static bool (SDLCALL *p_GetGamepadButton)(SDL_Gamepad *, SDL_GamepadButton);
+ static Sint16 (SDLCALL *p_GetGamepadAxis)(SDL_Gamepad *, SDL_GamepadAxis);
+ static void (SDLCALL *p_UpdateGamepads)(void);
+ static bool (SDLCALL *p_RumbleGamepad)(SDL_Gamepad *, Uint16, Uint16, Uint32);
++static bool (SDLCALL *p_GamepadHasSensor)(SDL_Gamepad *, SDL_SensorType);
++static bool (SDLCALL *p_SetGamepadSensorEnabled)(SDL_Gamepad *, SDL_SensorType, bool);
++static bool (SDLCALL *p_GetGamepadSensorData)(SDL_Gamepad *, SDL_SensorType, float *, int);
++static Uint64 (SDLCALL *p_GetTicksNS)(void);
+ static void (SDLCALL *p_free)(void *);
+ 
+ static int load_sdl(void)
+@@ -103,6 +109,10 @@ static int load_sdl(void)
+     GET(p_GetGamepadAxis, "SDL_GetGamepadAxis")
+     GET(p_UpdateGamepads, "SDL_UpdateGamepads")
+     GET(p_RumbleGamepad, "SDL_RumbleGamepad")
++    GET(p_GamepadHasSensor, "SDL_GamepadHasSensor")
++    GET(p_SetGamepadSensorEnabled, "SDL_SetGamepadSensorEnabled")
++    GET(p_GetGamepadSensorData, "SDL_GetGamepadSensorData")
++    GET(p_GetTicksNS, "SDL_GetTicksNS")
+     GET(p_free, "SDL_free")
+ #undef GET
+     return 1;
+@@ -122,6 +132,10 @@ static int load_sdl(void)
+ #define p_GetGamepadAxis SDL_GetGamepadAxis
+ #define p_UpdateGamepads SDL_UpdateGamepads
+ #define p_RumbleGamepad SDL_RumbleGamepad
++#define p_GamepadHasSensor SDL_GamepadHasSensor
++#define p_SetGamepadSensorEnabled SDL_SetGamepadSensorEnabled
++#define p_GetGamepadSensorData SDL_GetGamepadSensorData
++#define p_GetTicksNS SDL_GetTicksNS
+ #define p_free SDL_free
+ static int load_sdl(void) { return 1; }
+ #endif
+@@ -167,6 +181,33 @@ static void read_pad(Pad *p, XINPUT_STATE *out)
+     out->Gamepad.sThumbRY = clamp_neg(p_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY));
+ }
+ 
++int  (*xbox_pad_motion_wanted)(void);
++void (*xbox_pad_motion)(const float gyro[3], const float accel[3], float dt);
++volatile int xbox_rumble_off;
++
++/* The first controller's sensors, while they are wanted. */
++static void motion(Pad *p)
++{
++    int want = p->port == 0 && xbox_pad_motion && xbox_pad_motion_wanted && xbox_pad_motion_wanted();
++    float g[3], a[3] = { 0, 0, 0 };
++    Uint64 now;
++    if (p->motion < 0 || (!want && !p->motion)) return;
++    if (want != p->motion) {
++        if (want && !p_GamepadHasSensor(p->pad, SDL_SENSOR_GYRO)) { p->motion = -1; return; }
++        p_SetGamepadSensorEnabled(p->pad, SDL_SENSOR_GYRO, want);
++        if (p_GamepadHasSensor(p->pad, SDL_SENSOR_ACCEL)) p_SetGamepadSensorEnabled(p->pad, SDL_SENSOR_ACCEL, want);
++        p->motion = want;
++        p->motion_at = 0;
++        fprintf(stderr, "  [INPUT] motion sensors %s\n", want ? "on" : "off");
++        return;
++    }
++    now = p_GetTicksNS();
++    if (!p_GetGamepadSensorData(p->pad, SDL_SENSOR_GYRO, g, 3)) return;
++    p_GetGamepadSensorData(p->pad, SDL_SENSOR_ACCEL, a, 3);
++    if (p->motion_at) xbox_pad_motion(g, a, (float)(now - p->motion_at) / 1e9f);
++    p->motion_at = now;
++}
++
+ /* Open new pads, drop gone ones, and give each the lowest free port. */
+ static void rescan(void)
+ {
+@@ -306,8 +347,9 @@ static DWORD WINAPI sdl_thread(LPVOID unused)
+                 p->st.Gamepad = st.Gamepad;
+                 p->st.dwPacketNumber++;
+             }
+-            lo = p->rumble_lo; hi = p->rumble_hi;
++            lo = xbox_rumble_off ? 0 : p->rumble_lo; hi = xbox_rumble_off ? 0 : p->rumble_hi;
+             LeaveCriticalSection(&s_lock);
++            motion(p);
+             if (lo != p->rumble_set_lo || hi != p->rumble_set_hi) {
+                 p_RumbleGamepad(p->pad, lo, hi, (lo || hi) ? 0xFFFF : 0);   /* held until changed */
+                 p->rumble_set_lo = lo; p->rumble_set_hi = hi;
+diff --git a/src/input/sdl3_pads.h b/src/input/sdl3_pads.h
+index 8e084d1..186d64c 100644
+--- a/src/input/sdl3_pads.h
++++ b/src/input/sdl3_pads.h
+@@ -24,6 +24,13 @@ int sdl3pads_rumble(DWORD port, WORD lo, WORD hi);
+ /* A program with controls on its screen (Android): adds what they hold to the first controller's state, for every read of
+  * it; there: a real controller has this port. 1: the port counts as taken. */
+ extern int (*xbox_pad_touch)(XINPUT_GAMEPAD *g, int there);
++/* The first controller's motion sensors, for gyro aiming: they run while xbox_pad_motion_wanted says so. gyro: radians a
++ * second; accel: metres a second squared; dt: seconds since the reading before; in SDL's axes (x right, y up, z to the
++ * player). On this module's own thread. */
++extern int  (*xbox_pad_motion_wanted)(void);
++extern void (*xbox_pad_motion)(const float gyro[3], const float accel[3], float dt);
++/* 1: the motors stay still. */
++extern volatile int xbox_rumble_off;
+ #else
+ #define sdl3pads_start() ((void)0)
+ #define sdl3pads_get(port, out) 0
+-- 
+2.56.1.windows.1
+

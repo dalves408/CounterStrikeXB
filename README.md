@@ -3,7 +3,8 @@
 [![Get it on RecompLauncher](https://recomplauncher.com/assets/press/launcher/badge-dark.svg)](https://recomplauncher.com/game/counterstrikexb)
 [![Join the Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/3PEbG27wYU)
 
-A static recompilation of the original Xbox **Counter-Strike** (2003) into a native Windows x64 program, built on the
+A static recompilation of the original Xbox **Counter-Strike** (2003) into native programs for Windows, Linux (the
+Steam Deck too) and Android (Linux and Android from 1.0.8), built on the
 [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) toolkit. The game's own code is translated to C and runs
 natively, with the Xbox's kernel, GPU, audio, USB and network hardware modelled around it, and a Vulkan
 renderer (or Direct3D 11) drawing it at up to 5x the original resolution (4K).
@@ -25,28 +26,49 @@ renderer (or Direct3D 11) drawing it at up to 5x the original resolution (4K).
   and recover your Insignia account straight into the game.
 - **Title update 257** (the version Xbox Live expects), made from your own disc: no download needed.
 - **Office and Inferno,** the two downloadable maps, unlocked from the disc.
-- **Settings that apply as you play:** F1 in the game (keyboard, mouse or pad), `config.exe`, or RecompLauncher,
-  drawn in the look of the game's manual.
+- **Settings that apply as you play:** F1 in the game (keyboard, mouse, pad or touch), a settings program, or
+  RecompLauncher: the same ones on every system, drawn in the look of the game's manual.
+- **Touch controls** on phones, tablets and the Steam Deck's screen, with a layout you can edit: move, resize, remove and
+  add every control, for playing and for the menus.
 - **Controller, keyboard and mouse:** Xbox, PlayStation 4/5, Switch Pro and other pads through
-  SDL3, with rumble, found by themselves; the PC game's keys by default, every one remappable in the game; mouse aim.
+  SDL3, with rumble, found by themselves; the PC game's keys by default; every key and every pad button remappable in
+  the game; mouse aim, and gyro aim on controllers, handhelds and phones that have one.
 - **Voice chat** in system link and Xbox Live matches with your PC's microphone, as with the Xbox Live Communicator:
   always on or push to talk, and off until you turn it on.
 - **Logs and problem reports** that RecompLauncher and `config.exe` can attach to a report.
 
 ## Install
 
-- **Setup:** run `CounterStrike-Setup-<version>.exe` from the
+| System | Download |
+| --- | --- |
+| Windows 10/11, 64-bit | `CounterStrike-Setup-<version>.exe`, or `CounterStrike-v<version>-Windows-x64.zip` for RecompLauncher |
+| Linux from 2022 on, Steam Deck | `CounterStrikeXB-<version>-x86_64.AppImage` |
+| Android 10 or newer, 64-bit | `CounterStrikeXB-<version>-android-arm64.apk` |
+
+- **Windows, Setup:** run `CounterStrike-Setup-<version>.exe` from the
   [latest release](https://github.com/dalves408/CounterStrikeXB/releases/latest) (Windows 10/11, 64-bit, no
   administrator rights needed). It asks for your disc image (`.iso`/`.xiso`) or a folder holding `default.xbe`,
   checks it is the USA release, and copies the 1.6 GB of game files into `<install folder>\game_files`. It can also
   install the hi-res texture pack, downloading it if the parts are not beside it. Running a newer Setup over an
   install only replaces the program files; the same version offers Repair. Silent install:
   `CounterStrike-Setup-<version>.exe /VERYSILENT /SOURCE=<image or folder> /DIR=<folder>`.
-- **RecompLauncher:** add the release's `CounterStrike-v<version>-Windows-x64.zip`. The launcher asks for the disc,
-  checks it against Redump, prepares it and starts the game. Its Big Picture mode always starts the game fullscreen.
+- **Linux:** make the AppImage executable (Properties, or `chmod +x`) and start it. It opens Setup, with the same steps as
+  on Windows: the folder, your disc image (one beside the AppImage or in Downloads is found by itself), then the
+  application menu, a desktop icon, Steam (for the Steam Deck's Game Mode) and the hi-res texture pack. The chosen
+  folder then holds everything; deleting it removes the game. Start a newer AppImage to update: your files, settings and
+  saves stay. The game needs a graphics driver with Vulkan 1.1. Without a window:
+  `./CounterStrikeXB-<version>-x86_64.AppImage --install <folder> --iso <image or folder>`; `--help` lists the rest.
+- **Android:** install the APK and start it. It asks for your disc image (`.iso`/`.xiso`) and copies the game files out of
+  it once. The settings are the F1 button at the top of the screen, or Back. A controller works too. The phone needs
+  Vulkan 1.0.3 and about 2 GB of free space.
+- **RecompLauncher** (Windows and Linux): it installs the release, asks for the disc, checks it against Redump, prepares it
+  and starts the game. Its Big Picture mode always starts the game fullscreen.
 
-Your settings, key map, saves, Xbox Live identity and logs are in `%LOCALAPPDATA%\CounterStrikeXB`. A new install
-starts fullscreen; an upgrade or repair keeps your settings.
+**Where your things are:** settings, key map, saves, Xbox Live identity and logs are in `%LOCALAPPDATA%\CounterStrikeXB` on
+Windows (or in `data` beside the game, when you put an empty `portable.txt` there), in the `CounterStrikeXB` folder beside
+the AppImage on Linux, and in the game's own `recompdata` folder when RecompLauncher runs it (from 1.0.8; saves come over
+with the launcher's backups, settings start fresh). A new install starts fullscreen; an upgrade or repair keeps your
+settings.
 
 ### Hi-res texture pack
 
@@ -80,7 +102,7 @@ The keys are the PC game's where the Xbox game has the same action:
 | T | Push to talk, when the microphone is set to it |
 
 Flashlight, night vision and chat have no key: the Xbox game has no such action. Change any key in the F1 menu's
-**Controls** tab or in `config.exe`: click a key (or Enter), then press the new key, mouse button or wheel. Each action
+**Keys** tab or in `config.exe`: click a key (or Enter), then press the new key, mouse button or wheel. Each action
 takes up to three keys; a key does one thing, so giving it to another action moves it. Changes made in the F1 menu
 work at once. A key map made by an earlier version is kept; Reset to defaults brings in these keys.
 
@@ -90,7 +112,15 @@ Xbox places (Cross = A, Circle = B, Square = X, Triangle = Y, Options = START, S
 L1/R1 = White/Black) and rumble. Each takes the first free controller port. If Steam Input or DS4Windows also turns
 your pad into an Xbox one, the game notices (its presses show up on that Xbox pad too) and uses it once, as the Xbox
 pad with your Steam or DS4Windows layout. **Controllers** in the settings is Auto by default; All (no check)
-is there too (`[input] other_controllers` 1 or 2 in `settings.ini`), applied at the next start.
+is there too (`[input] other_controllers` 1 or 2 in `settings.ini`), applied at the next start. The **Buttons** tab puts
+each action on the button you want while you play; in the menus the buttons stay as on the Xbox.
+
+**Gyro aim** (Input tab, off by default) turns the view as you tilt a PlayStation 4 or 5, Switch or Steam Deck controller,
+or the phone. With mouse aim on it is exact; without, it works as the right stick, on Xbox Live too.
+
+**On a touch screen** the left thumb moves, the right side of the screen turns the view, and FIRE does both. The **Touch**
+tab has the size, opacity, look speed, double tap to fire, and **Edit the layout**: drag a control to move it, tap it to
+resize or remove it, and Add brings back the ones that are away (the radio messages, fast look and others).
 
 **Mouse aim** (off by default; F1 or `config.exe`): the mouse turns the view directly, as in the PC game, at
 Half-Life's default speed times the sensitivity you pick (0.5x to 3x), optionally inverted. In a match the mouse
@@ -103,7 +133,7 @@ bottom row with its 4:3 spacing), and the menus stay 4:3 in the middle. The wind
 
 **Voice chat** (Microphone in F1 or `config.exe`; off by default) works in system link and Xbox Live matches, as with the
 Xbox's headset, with Windows' default microphone. Always on sends your voice whenever you speak, and Push to talk only
-while its key (T, or the one you choose under Controls) is held. While it is Off the microphone is not opened, and you
+while its key (T, or the one you choose under Keys; TALK on a touch screen) is held. While it is Off the microphone is not opened, and you
 still hear the others, through the game's own sound. A PC has no echo removal, so with loud speakers use push to talk
 or headphones. The controllers' buttons are all taken by the game, so push to talk is a keyboard key.
 
@@ -131,13 +161,19 @@ these as you play, saving them as you go:
 | Stretch image | fill the window instead of keeping its shape |
 | Widescreen | off (4:3, default) / on (your screen's shape; not on Xbox Live) |
 | VSync | on / off |
+| Show FPS | off / on |
+| Drawn with | Vulkan (default), Direct3D 11 (Windows) |
 | Frame rate cap | 30, 60 (default), 72 (on 144 Hz or FreeSync/G-Sync monitors) |
 | Anti-aliasing | off, 2x, 4x, 8x MSAA |
 | Anisotropic filtering | off, 2x to 16x |
 | Hi-res textures | on / off (when the pack is installed) |
 | Mouse aim, Sensitivity, Invert | see above |
-| Other controllers | Auto (default), Xbox only, All |
-| Microphone | Off (default), Always on, Push to talk |
+| Volume | 0% to 100% |
+| Microphone, its volume, automatic level, noise reduction | Off (default), Always on, Push to talk |
+| Crouch | hold (default) or toggle |
+| Controllers, Vibration | Auto (default) or All; on / off |
+| Gyro aim, Gyro sensitivity, Invert | see above |
+| Buttons, Keys, Touch | see above |
 
 72 FPS is the game's own limit, as on the PC version of the time. It is offered only where it looks smooth: on a
 144 Hz monitor (two refreshes per frame) or one with FreeSync/G-Sync Compatible; on other monitors 60 is the top,
@@ -149,8 +185,8 @@ one frame every few refreshes, so every frame is shown for the same time.
 Insignia's hosts (consoles and xemu) correct the movement of a faster client, which makes the view stutter whenever
 you move. Menus, single player and System Link keep your cap.
 
-`config.exe` has the same options and the same Controls tab, and changes made there or in RecompLauncher while the
-game runs apply within a second (keys and other controllers at the next start). Everything is stored in `%LOCALAPPDATA%\CounterStrikeXB\settings.ini` and `keymap.ini`.
+`config.exe` (on Linux: Settings in the application menu, or `--settings`) has the same pages, and changes made there or in RecompLauncher while the
+game runs apply within a second (keys and other controllers at the next start). Everything is stored in `settings.ini` and `keymap.ini`.
 
 ### System link
 
@@ -234,10 +270,16 @@ Recover from Insignia briefly starts the game, which signs your console in, fetc
 The recovery number is never logged or stored. Creating a brand-new account still needs the Xbox dashboard on a
 console.
 
+**On Linux and Android** the same is in the game: F1, Display, **Set up Insignia**. Choose your files there in any order
+and by any name; each is recognised and checked. Save, and the game restarts as your console; then **Recover an
+account** fetches your account with your gamertag and the 16-digit number, which is not stored. **Remove from here**
+takes it all off the device again. On Linux the settings program has the page too (recovering needs the game), and
+`counterstrikexb --insignia eeprom.bin hddinfo.txt` does it from a terminal.
+
 Without an EEPROM and a hard-drive key the game never contacts Insignia: it blocks all internet traffic and plays
 system link only.
 
-Its optional step 4, **System Link key...**, is separate from Xbox Live: it makes the key for System Link with
+Insignia Setup's optional step 4, **System Link key...**, is separate from Xbox Live: it makes the key for System Link with
 xemu (see [System Link with xemu](#system-link-with-xemu)) and changes nothing else.
 
 Then choose Xbox Live in the game and pick your gamertag. Matches run at 30 FPS, like everyone else's on Insignia.
@@ -253,6 +295,8 @@ report if the game crashes.
 - In `config.exe`, **Report a problem...** opens the logs folder with the newest log selected and a new GitHub issue
   filled in with the game version and PC; describe the problem and drag the log onto it.
 - RecompLauncher's crash report attaches the newest log by itself.
+- On Android, **Save a problem report** (F1, Display) puts the log and the settings in Downloads as one file, without keys,
+  accounts or network addresses.
 
 ## Building from source
 
@@ -295,7 +339,11 @@ checks every file. `python scripts\index_texture_pack.py <asset-root>` builds a 
 
 - `src/` - Counter-Strike's host code: entry point and settings, the Vulkan and Direct3D 11 renderers, the texture pack,
   the F1/Esc menus, relaunch handling, the downloadable maps, Xbox Live account recovery, logs.
+- `src/cs_options.json` - every setting, for the menus, the settings program and RecompLauncher
+  (`python scripts\make_options.py` after a change).
 - `config/` - `config.exe`, the settings and controls program.
+- `port/` - Linux and Android: the window, touch controls, Setup (`port/src/setup.c`), and the packages
+  (`port/linux/build_appimage.sh`, `port/android/build_apk.sh`).
 - `insignia/` - `insignia_setup.exe`.
 - `installer/` - the Setup scripts, the disc importer and the title update patcher.
 - `scripts/` - setup, disc extraction, the translation pipeline, build, run and release scripts.

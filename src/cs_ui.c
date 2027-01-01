@@ -8,12 +8,27 @@
 
 #include "cs_ui.h"
 
-#define C_BG_TOP   RGB(34, 70, 112)
-#define C_BG_MID   RGB(18, 44, 82)
-#define C_BG_BOT   RGB(8, 22, 46)
-#define C_GRID     RGB(38, 74, 116)
-#define C_RING     RGB(96, 112, 74)
-#define C_OUTLINE  RGB(6, 16, 36)
+static const COLORREF DARK[P_COLORS] = {
+    [P_NAVY] = RGB(10, 26, 56), [P_NAVY_LIT] = RGB(24, 56, 104), [P_EDGE] = RGB(132, 166, 206), [P_GOLD] = RGB(226, 198, 42),
+    [P_WHITE] = RGB(244, 246, 250), [P_TEXT] = RGB(220, 228, 238), [P_CREAM] = RGB(240, 232, 176), [P_DIM] = RGB(140, 162, 192),
+    [P_TOP] = RGB(34, 70, 112), [P_MID] = RGB(18, 44, 82), [P_BOT] = RGB(8, 22, 46), [P_GRID] = RGB(38, 74, 116),
+    [P_RING] = RGB(96, 112, 74), [P_OUTLINE] = RGB(6, 16, 36), [P_ROW] = RGB(60, 88, 128), [P_SLOT] = RGB(70, 98, 136),
+    [P_LISTEN] = RGB(92, 64, 8), [P_RULE] = RGB(150, 132, 30) };
+static const COLORREF LIGHT[P_COLORS] = {
+    [P_NAVY] = RGB(250, 252, 255), [P_NAVY_LIT] = RGB(255, 243, 190), [P_EDGE] = RGB(112, 142, 182), [P_GOLD] = RGB(214, 172, 24),
+    [P_WHITE] = RGB(12, 32, 66), [P_TEXT] = RGB(28, 48, 82), [P_CREAM] = RGB(58, 58, 40), [P_DIM] = RGB(82, 102, 132),
+    [P_TOP] = RGB(244, 247, 252), [P_MID] = RGB(234, 240, 248), [P_BOT] = RGB(216, 226, 240), [P_GRID] = RGB(222, 231, 243),
+    [P_RING] = RGB(222, 216, 180), [P_OUTLINE] = RGB(255, 255, 255), [P_ROW] = RGB(176, 194, 218), [P_SLOT] = RGB(176, 194, 218),
+    [P_LISTEN] = RGB(255, 226, 130), [P_RULE] = RGB(232, 206, 120) };
+const COLORREF *csui_palette = DARK;
+void csui_light(int on) { csui_palette = on ? LIGHT : DARK; }
+
+#define C_BG_TOP   csui_palette[P_TOP]
+#define C_BG_MID   csui_palette[P_MID]
+#define C_BG_BOT   csui_palette[P_BOT]
+#define C_GRID     csui_palette[P_GRID]
+#define C_RING     csui_palette[P_RING]
+#define C_OUTLINE  csui_palette[P_OUTLINE]
 #define C_DIAL     RGB(176, 178, 170)
 #define C_DIAL_DK  RGB(96, 100, 100)
 #define C_DIAL_YEL RGB(232, 222, 48)
@@ -228,7 +243,7 @@ int csui_title(HDC dc, const CsUiFonts *f, const RECT *band, const char *title)
     poly(dc, p, 3, CSUI_GOLD, CSUI_GOLD);
     /* the gold double rule under the title */
     line(dc, band->left, rule, band->right, rule, CSUI_GOLD, csui_px(f, 4) > 0 ? csui_px(f, 4) : 1);
-    line(dc, band->left, rule + csui_px(f, 6), band->right, rule + csui_px(f, 6), RGB(150, 132, 30), 1);
+    line(dc, band->left, rule + csui_px(f, 6), band->right, rule + csui_px(f, 6), csui_palette[P_RULE], 1);
     SetRect(&t, band->left + csui_px(f, 40), band->top, band->right, rule - csui_px(f, 4));
     csui_heading(dc, f->title, &t, title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     return t.left + text_w(dc, f->title, title);
@@ -246,8 +261,8 @@ void csui_tab(HDC dc, const CsUiFonts *f, const RECT *r, const char *text, int a
 
 void csui_keyslot(HDC dc, const CsUiFonts *f, const RECT *r, const char *text, int selected, int listening)
 {
-    COLORREF fill = listening ? RGB(92, 64, 8) : (selected ? CSUI_NAVY_LIT : CSUI_NAVY);
-    COLORREF edge = listening || selected ? CSUI_GOLD : RGB(70, 98, 136);
+    COLORREF fill = listening ? csui_palette[P_LISTEN] : (selected ? CSUI_NAVY_LIT : CSUI_NAVY);
+    COLORREF edge = listening || selected ? CSUI_GOLD : csui_palette[P_SLOT];
     HBRUSH br = CreateSolidBrush(fill);
     HPEN pen = CreatePen(PS_SOLID, 1, edge);
     HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);

@@ -2067,7 +2067,8 @@ static void cs_flip(void)
     if (s_log) gpu_timer_flip();
     drawlog(3, NULL, NULL, s_dl_in_cpu, s_dl_in_gv, (s_dl_no_rt << 16) | (s_dl_none_kept & 0xFFFF));
     s_dl_in_cpu = s_dl_in_gv = s_dl_no_rt = s_dl_none_kept = 0;
-    s_frame++; s_tick++; st_flips++;
+    s_frame++; s_tick++; st_flips++; cs_frames_shown++;
+    if (s_frame == 30) cs_overlay_start();
     if (s_csv && (s_frame % 30) == 0) fflush(s_csv);   /* runs are often ended by killing the process */
     now = GetTickCount();
     if (s_log && now - last >= 2000) {

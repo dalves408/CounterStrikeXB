@@ -47,7 +47,11 @@ void cs_voice_apply(void)
     CsKeyMap m;
     cs_keys_load(&m);
     for (i = 0; i < CSK_SLOTS; i++) s_talk[i] = m.vk[CSK_TALK][i];
-    xbox_mic_set(mode, 100, 1, 2, 0);
+#ifdef __ANDROID__
+    xbox_mic_set(mode, g_cs_settings.mic_volume, g_cs_settings.mic_auto, g_cs_settings.mic_noise, 1);     /* a phone's speaker is beside its microphone */
+#else
+    xbox_mic_set(mode, g_cs_settings.mic_volume, g_cs_settings.mic_auto, g_cs_settings.mic_noise, 0);
+#endif
     if (mode != last)
         fprintf(stderr, "[CS-VOICE] microphone %s\n", mode == 0 ? "off" : mode == 1 ? "always on" : "push to talk");
     last = mode;

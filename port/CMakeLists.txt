@@ -45,10 +45,10 @@ target_include_directories(game_code PRIVATE ${CS_INCLUDES})
 
 set(CS_SOURCES
     ${SRC}/recomp_manual.c ${SRC}/cs_gpu.c ${SRC}/cs_kernel.c ${SRC}/cs_account.c ${SRC}/cs_launch.c
-    ${SRC}/cs_settings.c ${SRC}/cs_overlay.c ${SRC}/cs_ui.c ${SRC}/cs_keys.c ${SRC}/cs_content.c ${SRC}/cs_mouse.c ${SRC}/cs_bot.c
+    ${SRC}/cs_settings.c ${SRC}/cs_overlay.c ${SRC}/cs_ui.c ${SRC}/cs_page.c ${SRC}/cs_options.c ${SRC}/cs_pad.c ${SRC}/cs_gyro.c ${SRC}/cs_keys.c ${SRC}/cs_content.c ${SRC}/cs_mouse.c ${SRC}/cs_bot.c
     ${SRC}/cs_wide.c ${SRC}/cs_voice.c ${SRC}/cs_vsh_hlsl.c ${SRC}/cs_rc_hlsl.c
     src/main_posix.c src/render_null.c src/diag_posix.c src/window.c
-    src/share_none.c src/mouse.c src/firstrun_posix.c
+    src/share_none.c src/mouse.c src/touch.c src/firstrun_posix.c src/identity.c src/live.c
     ${SRC}/cs_vk.c ${SRC}/cs_texture_pack.c ${SRC}/vk/vk_core.c ${SRC}/vk/vk_bc.c ${SRC}/vk/vk_cache.c ${SRC}/vk/vk_output.c
     src/win_extra.c src/user.c src/gdi.c src/proc.c)
 option(CS_TEST_BOT "Test build with the bot (src/cs_bot.c)" OFF)
@@ -57,7 +57,13 @@ if(CS_TEST_BOT)
 endif()
 # HLSL to SPIR-V: the system's glslang. Apart from the rest, whose 16-bit wchar_t C++'s library does not have.
 find_path(GLSLANG_INC glslang/Public/ShaderLang.h REQUIRED)
-find_library(VULKAN_LIB vulkan REQUIRED)
+if(ANDROID)
+    find_library(VULKAN_LIB vulkan REQUIRED)
+else()      # loaded at run time (volk), so Setup and the settings open on a system without it (scripts/setup.ps1 gets both)
+    set(VULKAN_LIB "")
+    set(CS_VOLK ${CS_ROOT}/.deps/volk CACHE PATH "volk's source")
+    set(CS_VULKAN_HEADERS ${CS_ROOT}/.deps/Vulkan-Headers/include CACHE PATH "Vulkan's headers")
+endif()
 add_library(vk_hlsl STATIC ${SRC}/vk/vk_hlsl.cpp)
 target_compile_options(vk_hlsl PRIVATE -O2 -Wno-everything)
 target_compile_definitions(vk_hlsl PRIVATE ENABLE_HLSL=1)
@@ -70,12 +76,24 @@ foreach(L glslang HLSL SPIRV glslang-default-resource-limits MachineIndependent 
     endif()
 endforeach()
 if(ANDROID)      # an app is a library that Android's own program loads (port/android)
-    add_library(counterstrikexb SHARED ${CS_SOURCES} src/android.c src/touch.c src/regs_android.c)
+    add_library(counterstrikexb SHARED ${CS_SOURCES} src/android.c src/regs_android.c)
     set_target_properties(counterstrikexb PROPERTIES OUTPUT_NAME main)
     target_link_libraries(counterstrikexb PRIVATE log android aaudio)
     target_link_options(counterstrikexb PRIVATE -Wl,-z,max-page-size=16384 -Wl,-Bsymbolic -Wl,--no-undefined)
 else()
-    add_executable(counterstrikexb ${CS_SOURCES})
+    # Setup, the settings program and the texture pack's unpacking (LZMA SDK, public domain) are in the same program
+    set(LZ ${CS_ROOT}/third_party/lzma)
+    add_library(lzma7z STATIC ${LZ}/7zAlloc.c ${LZ}/7zArcIn.c ${LZ}/7zBuf.c ${LZ}/7zCrc.c ${LZ}/7zCrcOpt.c ${LZ}/7zDec.c ${LZ}/7zFile.c
+        ${LZ}/7zStream.c ${LZ}/Bcj2.c ${LZ}/Bra.c ${LZ}/Bra86.c ${LZ}/BraIA64.c ${LZ}/CpuArch.c ${LZ}/Delta.c ${LZ}/Lzma2Dec.c ${LZ}/LzmaDec.c)
+    target_compile_options(lzma7z PRIVATE -O2 -w)
+    add_executable(counterstrikexb ${CS_SOURCES} src/setup.c src/steam.c src/texpack.c ${CS_ROOT}/config/config.c)
+    target_include_directories(counterstrikexb PRIVATE ${LZ})
+    add_library(volk STATIC ${CS_VOLK}/volk.c)
+    target_include_directories(volk PUBLIC BEFORE ${CS_VOLK} ${CS_VULKAN_HEADERS})
+    target_compile_definitions(volk PUBLIC VK_NO_PROTOTYPES)
+    set_property(SOURCE ${SRC}/cs_vk.c ${SRC}/vk/vk_core.c ${SRC}/vk/vk_output.c APPEND PROPERTY COMPILE_OPTIONS -include volk.h)
+    target_link_libraries(counterstrikexb PRIVATE volk)
+    target_link_libraries(counterstrikexb PRIVATE lzma7z)
     target_link_libraries(counterstrikexb PRIVATE pthread)
 endif()
 target_compile_options(counterstrikexb PRIVATE -O2 -fms-extensions -fshort-wchar -Wno-everything)

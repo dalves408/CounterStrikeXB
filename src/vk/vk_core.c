@@ -3577,7 +3577,7 @@ int vkr_init(void)
 
     if (vkr.dev) return 1;
     pthread_mutex_init(&g.lock, NULL);
-#ifdef _WIN32
+#ifdef VOLK_H_          /* Windows, Linux: loaded at run time */
     if (volkInitialize() != VK_SUCCESS) { VKR_LOG("no Vulkan on this PC\n"); return 0; }
 #endif
     env = (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion");
@@ -3620,7 +3620,7 @@ int vkr_init(void)
         ici.enabledExtensionCount = 0;
         if (vkCreateInstance(&ici, NULL, &vkr.inst) != VK_SUCCESS) { VKR_LOG("no Vulkan instance\n"); return 0; }
     }
-#ifdef _WIN32
+#ifdef VOLK_H_
     volkLoadInstance(vkr.inst);
 #endif
     n = 8;

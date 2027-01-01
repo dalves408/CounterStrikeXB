@@ -194,6 +194,7 @@ def main():
     iscc = find_iscc()
     print(f'Inno Setup: {iscc}', flush=True)
 
+    run(sys.executable, ROOT / 'scripts' / 'make_options.py', '--check')
     for rc in ('cs.rc', 'config.rc', 'insignia.rc'):
         set_rc_version(ROOT / 'resources' / rc, args.version)
     if not args.skip_build:

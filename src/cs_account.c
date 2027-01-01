@@ -121,9 +121,24 @@ static int read_recover_input(void)
     return n >= 12;
 }
 
+static int s_on = -1, s_stays;              /* s_stays: asked for while the game runs, which goes on after it */
+int cs_account_begin(const char *tag, const char *number)
+{
+    if (s_mode != MODE_NONE) return 0;      /* once a run: the library stays signed in as the console */
+    snprintf(s_name, sizeof s_name, "%s", tag);
+    snprintf(s_card, sizeof s_card, "%s", number);
+    s_stays = 1;
+    s_mode = MODE_RECOVER;
+    s_state = ST_WAIT;
+    fprintf(stderr, "[ACCT] account recovery, asked for in the game\n");
+    InterlockedExchange((volatile LONG *)&s_on, 1);
+    return 1;
+}
+int cs_account_result(void) { return s_state == ST_DONE ? s_result : -1; }
+
 int cs_account_enabled(void)
 {
-    static int on = -1;
+    int on = s_on;
     if (on < 0) {
         const char *m = getenv("CS_ACCT");
         on = 0;
@@ -145,6 +160,7 @@ int cs_account_enabled(void)
             fprintf(stderr, "[ACCT] account recovery for a gamertag of %u characters\n", (unsigned)strlen(s_name));
         }
         if (s_mode != MODE_NONE) { s_state = ST_WAIT; on = 1; }
+        s_on = on;
     }
     return on;
 }
@@ -414,7 +430,7 @@ static void step(void)
  * drive has already written the account area to its file. */
 void cs_account_finish(void)
 {
-    if (s_mode != MODE_RECOVER) return;
+    if (s_mode != MODE_RECOVER || s_stays) return;
     fprintf(stderr, "[ACCT] account recovery finished: result %d\n", s_result);
     cs_diag_flush();                   /* the log file gets every line before the process ends */
     TerminateProcess(GetCurrentProcess(), (UINT)s_result);
@@ -440,6 +456,7 @@ void cs_account_thread(void)
         }
         gcall(MEM32(THUNK_KEDELAY), 0, 3, a);
     }
+    SecureZeroMemory(s_card, sizeof s_card);        /* one that was never sent */
     fprintf(stderr, "[ACCT] account thread done (result %d)\n", s_result);
     cs_account_finish();
     g_eax = 0;                         /* the bridge pops what it pushed */
@@ -454,7 +471,7 @@ void cs_account_tick(void)
 {
     if (s_state != ST_WAIT || s_thread_started) return;
     if (s_t0 == 0) s_t0 = cs_now_ms();
-    if (!MEM32(VA_CXO) || cs_now_ms() - s_t0 < 20000.0) return;
+    if (!MEM32(VA_CXO) || (!s_stays && cs_now_ms() - s_t0 < 20000.0)) return;
     if (!g_fs_base || MEM8(g_fs_base + 0x24) != 0) return;
     if (g_esp < 0x00890000u || g_esp >= 0x01090000u) return;
     if (MEM32(g_esp) < 0x00012000u || MEM32(g_esp) >= 0x00240260u) return;

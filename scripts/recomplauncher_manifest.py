@@ -1,4 +1,5 @@
-"""The RecompLauncher manifest (recomplauncher.json) for the Counter-Strike Windows release, and the SDK ZIP that carries it.
+"""The RecompLauncher manifest (recomplauncher.json) for the Counter-Strike release, and the Windows ZIP that carries it. The
+AppImage has the same file at its root (port/linux/build_appimage.sh, --json-only).
 
     python scripts/recomplauncher_manifest.py --version 1.0.0 [--build build_release/RelWithDebInfo] [--out installer/Output]
 
@@ -16,67 +17,55 @@ import sys
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import make_options  # noqa: E402
+
 # Redump, Microsoft Xbox, Counter-Strike (USA) (En,Fr,Es,It,Ko) (http://redump.org/disc/35835/): the image this build
 # was made from, checked by CRC-32.
 DUMPS = [{'name': 'Counter-Strike', 'size': 7825162240, 'crc32': '275fb9f8'}]
 
-DATA = '{local}/CounterStrikeXB'    # %LOCALAPPDATA%\CounterStrikeXB: settings.ini, keymap.ini, SaveData, logs
+DATA = '{data}'                                 # what the game writes: settings, keys, saves, shader cache, logs (cs_data_dir)
+GAME = '{install}/game_files'
+APPIMAGE = 'CounterStrikeXB-x86_64.AppImage'    # the launcher finds the release's own name for it
 
 
 def manifest():
-    def setting(identifier, label, key, choices, default, help_text=None):
-        row = {
-            'id': identifier, 'label': label,
-            'choices': [{'label': name, 'set': {key: str(value)}} for name, value in choices],
-            'defaults': {key: str(default)},
-        }
-        if help_text:
-            row['help'] = help_text
-        return row
-
-    toggle = [('Off', 0), ('On', 1)]
-    settings = [
-        setting('scale', 'Render scale', 'display/resolution_scale',
-                [('1x (480p)', 1), ('2x (1080p)', 2), ('3x (1440p)', 3), ('4x (4K, lighter)', 4),
-                 ('4.5x (4K)', 4.5), ('5x (4K, sharpest)', 5)], 1,
-                'Pick your screen. 1x is the game as it was (the Xbox\'s 640x480); higher draws it sharper but needs '
-                'a faster graphics card.'),
-        setting('fullscreen', 'Fullscreen', 'display/fullscreen', toggle, 1,
-                'Big Picture mode always starts fullscreen. F11 or Alt+Enter switches in the game.'),
-        setting('stretch', 'Stretch image', 'display/stretch', [('Off (4:3)', 0), ('On (fills window)', 1)], 0),
-        setting('vsync', 'VSync', 'display/vsync', toggle, 0),
-        setting('frame-rate', 'Frame rate limit', 'display/frame_rate',
-                [('30', 30), ('60', 60), ('72', 72)], 60,
-                '72 is the game\'s own limit. The game uses it on 144 Hz or FreeSync/G-Sync monitors; elsewhere it '
-                'runs at 60, the smooth choice there.'),
-        setting('msaa', 'Anti-aliasing (MSAA)', 'display/msaa', [('Off', 1), ('2x', 2), ('4x', 4), ('8x', 8)], 1),
-        setting('anisotropy', 'Texture filtering', 'display/anisotropy',
-                [('Off', 1), ('2x', 2), ('4x', 4), ('8x', 8), ('16x', 16)], 1),
-        setting('hires-textures', 'Hi-res textures', 'display/hires_textures', toggle, 1,
-                'Uses the hi-res texture pack (a texture_pack folder beside the game) when it is installed.'),
-        setting('mouse-aim', 'Mouse aim', 'input/mouse_aim', toggle, 0,
-                'The mouse turns the view, as in the PC game. Xbox Live will not sign in while it is on: it is '
-                'controller only, shared with players on Xbox and xemu. Single player and System Link keep it.'),
-        setting('mouse-sensitivity', 'Mouse sensitivity', 'input/mouse_sensitivity',
-                [('0.5x', 50), ('0.75x', 75), ('1x', 100), ('1.5x', 150), ('2x', 200), ('3x', 300)], 100),
-    ]
+    """The settings are the F1 menu's (src/cs_options.json), but those only a phone has and the pad's buttons, which change
+    places with each other (the game does that)."""
+    settings = []
+    for o in make_options.load()['options']:
+        if o.get('action') or o.get('on') in ('android', 'touch') or o['tab'] == 'Buttons' or o.get('launcher') is False:
+            continue
+        settings.append({
+            'id': o['id'], 'label': o['label'], 'group': o['heading'] if 'heading' in o else settings[-1]['group'],
+            'help': o.get('launcher_help', o['help']) + (' Windows only.' if o.get('on') == 'windows' else '')
+                    + (' Takes effect at the next start.' if o.get('next_start') else ''),
+            'choices': [{'label': ' '.join(text.split()), 'set': {o['ini']: ini}} for text, _, ini in o['choices']],
+            'defaults': {o['ini']: next(ini for _, value, ini in o['choices'] if value == o['default'])},
+        })
     return {
         '$schema': 'https://recomplauncher.com/schema/recomplauncher.json',
         'format': 1,
         'name': 'Counter-Strike',
         'repo': 'dalves408/CounterStrikeXB',
-        'game': {
-            'kind': 'iso_or_folder',
-            'label': 'Your Counter-Strike Xbox disc image (the USA release) or the folder with its files (the one that holds default.xbe).',
+        'inputs': [{
+            'id': 'game',
+            'role': 'game',
+            'label': 'Your Counter-Strike Xbox disc image (the USA release), or the folder with its files (the one that holds default.xbe).',
+            'help': 'A full Redump image or a trimmed XISO. The title update is made from it.',
+            'formats': [{'type': 'file', 'extensions': ['iso', 'xiso']}, {'type': 'folder'}],
             'check': {'file': 'default.xbe', 'xdvdfs': 'default.xbe'},
             'dumps': DUMPS,
-        },
-        'start': {'program': ['cs2_xbox_recomp.exe']},
+        }],
+        'start': {'program': ['cs2_xbox_recomp.exe', APPIMAGE], 'opens': 'game'},
+        # The same for both systems (installer/cs_import.c, port/src/firstrun_posix.c). It runs again for every release:
+        # complete files stay, and need no disc.
         'prepare': {
-            'program': ['cs_import.exe'],
-            'args': ['--prepare', '{game}', '{install}/game_files'],
-            'label': 'Game files from your disc',
-            'timeout': 900,
+            'program': ['cs_import.exe', APPIMAGE],
+            'args': ['--prepare', '--game={input:game}', '--out=' + GAME],
+            'done': [GAME + '/default.xbe'],
+            'keeps_copy': True,
+            'label': 'Game files from your disc, with the title update',
         },
         'config': [{
             'format': 'ini',
@@ -85,30 +74,31 @@ def manifest():
         }],
         'settings': settings,
         'saves': [DATA + '/SaveData'],
-        # Named places for the buttons below. 'saves' is the launcher's own name for the save folder.
         'folders': {
+            'game': [{'path': GAME}],
             'saves': [{'path': DATA + '/SaveData'}],
             'data': [{'path': DATA}],
-            # The game's own log, one file per run and per map change, the last five kept (src/cs_diag.c). The launcher
-            # puts the newest .log from here in the crash report a player sends.
+            # One log per run and per map change, the last five kept. The launcher puts the newest in a crash report.
             'logs': [{'path': DATA + '/logs'}],
         },
         'actions': [
             {'id': 'open-saves', 'label': 'Open the save folder', 'open': 'saves'},
             {'id': 'open-data', 'label': 'Open the settings folder', 'open': 'data',
-             'help': 'settings.ini (the video options) and keymap.ini (your keyboard keys), also set by config.exe.'},
+             'help': 'settings.ini and keymap.ini (the keyboard; F1 in the game changes it), and your Xbox Live identity if you added one.'},
             {'id': 'open-logs', 'label': 'Open the logs folder', 'open': 'logs',
              'help': 'One log per run and per map change, the last five kept. Attach the newest to a problem report.'},
         ],
-        'exit_codes': {
-            '2': 'The disc image or folder could not be found.',
-            '3': 'That file is not an Xbox disc image.',
-            '4': 'That is not the supported version of Counter-Strike (the USA Xbox release).',
-            '5': 'The disc image is damaged or incomplete.',
-            '6': 'The game files could not be written to the install folder.',
-            '7': 'The title update could not be applied to the game files.',
+        'exit_codes': {'20': 'The game files are not there. Press Set Up Again on the game\'s page.'},
+        'looks': {'graphics_key': 'display/renderer', 'in': 'main', 'lines': 480},
+        'system': {
+            'windows': {'version': '10', 'graphics': {'d3d11': '11_0'}},
+            'linux': {'glibc': '2.35', 'graphics': {'vulkan': '1.1'}},      # port/linux/build_appimage.sh checks the glibc
+            'minimum': {
+                'os': 'Windows 10 or 11 64-bit, or 64-bit Linux from 2022 or newer',
+                'gpu': 'A graphics card with Direct3D 11 (Windows) or Vulkan',
+                'storage': '2 GB\n8.5 GB with the hi-res texture pack',
+            },
         },
-        'looks': {'graphics': 'd3d11', 'lines': 480},
     }
 
 

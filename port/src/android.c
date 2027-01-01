@@ -10,6 +10,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <jni.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -63,13 +64,51 @@ int port_android_again(char *const *argv, int argc)
     again_path(p, sizeof p);
     if (!(f = (fopen)(p, "w"))) return 0;
     for (i = 0; environ[i]; i++)
-        if ((!strncmp(environ[i], "CS_", 3) || !strncmp(environ[i], "RECOMP_", 7) || !strncmp(environ[i], "VKR_", 4)) && !strchr(environ[i], '\n'))
+        if ((!strncmp(environ[i], "CS_", 3) || !strncmp(environ[i], "RECOMP_", 7) || !strncmp(environ[i], "VKR_", 4)) && strncmp(environ[i], "RECOMP_XBOX_", 12) && !strchr(environ[i], '\n'))
             fprintf(f, "%s\n", environ[i]);
     fclose(f);
     activity("again", 0, 0, NULL);
     return 1;
 }
 int port_android_game(char *const *argv, int argc, int rd, int wr, int share, int *st) { (void)argv; (void)argc; (void)rd; (void)wr; (void)share; (void)st; return 0; }
+
+/* F1, Display, Save a problem report: the log of this run and the one before it, and the settings, in one file. What
+ * could say who or where the player is stays out: keys and accounts ([insignia], [network]) and network addresses. */
+static void report_part(FILE *o, const char *title, const char *path)
+{
+    char l[4096], *s;
+    int skip = 0;
+    FILE *f = (fopen)(path, "r");
+    if (!f) return;
+    fprintf(o, "\n==== %s ====\n", title);
+    while (fgets(l, sizeof l, f)) {
+        if (l[0] == '[' && strstr(path, "settings.ini")) skip = !strncmp(l, "[insignia]", 10) || !strncmp(l, "[network]", 9);
+        if (skip || strstr(l, "hdd_key")) continue;
+        for (s = l; *s; s++) {                  /* a.b.c.d and aa:bb:cc:dd:ee:ff */
+            int a, b, c, d, n = 0;
+            if ((s == l || !isalnum((unsigned char)s[-1])) && sscanf(s, "%3d.%3d.%3d.%3d%n", &a, &b, &c, &d, &n) == 4 && n && a > 0 && a < 256 && b >= 0 && c >= 0 && d >= 0) { memset(s, 'x', (size_t)n); s += n - 1; }
+            else if (isxdigit((unsigned char)*s) && (s == l || !isalnum((unsigned char)s[-1])) && sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x%n", (unsigned *)&a, (unsigned *)&b, (unsigned *)&c, (unsigned *)&d, (unsigned *)&(int){0}, (unsigned *)&(int){0}, &n) == 6 && n >= 11) { memset(s, 'x', (size_t)n); s += n - 1; }
+        }
+        fputs(l, o);
+    }
+    fclose(f);
+}
+void port_android_report(char *out, unsigned n)
+{
+    char p[1300], q[1300];
+    FILE *o;
+    fflush(stderr);
+    snprintf(q, sizeof q, "%s/report.txt", s_int);
+    if (!(o = (fopen)(q, "w"))) { snprintf(out, n, "The report could not be written."); return; }
+    fprintf(o, "Counter-Strike XB for Android, Android %d, %s\n", SDL_GetAndroidSDKVersion(), SDL_GetPlatform());
+    snprintf(p, sizeof p, "%s/CounterStrikeXB/settings.ini", s_ext); report_part(o, "settings", p);
+    snprintf(p, sizeof p, "%s/CounterStrikeXB/log.old.txt", s_ext); report_part(o, "the run before", p);
+    snprintf(p, sizeof p, "%s/CounterStrikeXB/log.txt", s_ext); report_part(o, "this run", p);
+    fclose(o);
+    activity("report", 'T', 0, q);
+    unlink(q);
+    snprintf(out, n, "Saved in Downloads as CounterStrikeXB-report.txt. Attach it to an issue at github.com/dalves408/CounterStrikeXB.");
+}
 
 static void env_file(const char *p)
 {
@@ -123,7 +162,8 @@ static void own_mac(const char *saves)
         snprintf(mac, sizeof mac, "00:50:F2:%02X:%02X:%02X", r >> 24 & 255, r >> 16 & 255, r >> 8 & 255);
         if ((f = (fopen)(p, "w"))) { fprintf(f, "%s\n", mac); fclose(f); }
     }
-    setenv("RECOMP_XBOX_MAC", mac, 0);
+    snprintf(p, sizeof p, "%s/CounterStrikeXB/eeprom.bin", s_ext);
+    if (access(p, R_OK)) setenv("RECOMP_XBOX_MAC", mac, 0);      /* with the player's own console here, its address is theirs */
 }
 
 static void boot(void)
@@ -137,10 +177,10 @@ static void boot(void)
     port_set_base(s_ext);
     if (chdir(s_ext)) {}
     setenv("HOME", s_ext, 1);
-    setenv("LOCALAPPDATA", s_ext, 1);
     snprintf(p, sizeof p, "%s/tmp", s_int); mkdir(p, 0700);
     setenv("TMPDIR", p, 1);
     snprintf(p, sizeof p, "%s/CounterStrikeXB", s_ext); mkdir(p, 0755);
+    setenv("CS_DATA_DIR", p, 1);
     /* what the game says, and the start's before it */
     snprintf(p, sizeof p, "%s/CounterStrikeXB/log.txt", s_ext); snprintf(o, sizeof o, "%s/CounterStrikeXB/log.old.txt", s_ext);
     rename(p, o);

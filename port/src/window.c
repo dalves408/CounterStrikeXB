@@ -14,11 +14,9 @@
 #include "port.h"
 #include "cs_settings.h"
 #include "vk/vk_host.h"
-#ifdef __ANDROID__
 #include "touch.h"
 #include "cs_overlay.h"
 #include "cs_launch.h"
-#endif
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern HWND xbox_fb_window(void);
@@ -148,21 +146,16 @@ int vkr_host_layers(VkrLayer *out, int max)
 {
     PortLayer p[16];
     int i, n;
-#ifdef __ANDROID__
     extern volatile int port_first_run_open;
     int t = port_first_run_open || cs_overlay_active() ? 0 : port_touch_layers(out, max, s_w, s_h);      /* under the menus */
     out += t; max -= t;
-#endif
     port_ui_lock();                              /* until vkr_host_layers_done */
     n = port_ui_layers(p, max < 16 ? max : 16);
     for (i = 0; i < n; i++) {
         out[i].x = p[i].x; out[i].y = p[i].y; out[i].w = (uint32_t)p[i].w; out[i].h = (uint32_t)p[i].h;
         out[i].opaque = p[i].opaque; out[i].id = p[i].id; out[i].version = p[i].version; out[i].px = p[i].px;
     }
-#ifdef __ANDROID__
-    n += t;
-#endif
-    return n;
+    return n + t;
 }
 void vkr_host_layers_done(void) { port_ui_unlock(); }
 
@@ -204,6 +197,7 @@ static void *guest_thread(void *u)
 /* CS_KEYS=<ms>:<key>,... (tests): keys pressed for 80 ms each, by SDL's names, at those times; "@XxY" is a click.
  * CS_KEYS2: the same for a game that restarted itself for a match. */
 static int s_again;
+static int s_plain;
 static void script_keys(void)
 {
     static const char *p; static int on = -1; static Uint64 up; static SDL_Event last;
@@ -215,6 +209,14 @@ static void script_keys(void)
     if (SDL_GetTicks() < (Uint64)ms) return;
     p += n; if (*p == ',') p++;
     memset(&last, 0, sizeof last);
+    if (name[0] == '~') {                       /* "~D3x100y200": finger 3 down there; M moves it, U lifts it (tests) */
+        float x = 0, y = 0; int id = 0;
+        sscanf(name + 2, "%dx%fy%f", &id, &x, &y);
+        last.type = name[1] == 'D' ? SDL_EVENT_FINGER_DOWN : name[1] == 'M' ? SDL_EVENT_FINGER_MOTION : SDL_EVENT_FINGER_UP;
+        last.tfinger.fingerID = (SDL_FingerID)id + 1; last.tfinger.x = x / (float)s_w; last.tfinger.y = y / (float)s_h;
+        SDL_PushEvent(&last);
+        return;
+    }
     if (name[0] == '@') {
         float x = 0, y = 0;
         sscanf(name + 1, "%f%*c%f", &x, &y);
@@ -239,12 +241,11 @@ static void on_event(const SDL_Event *e)         /* the menus first, then the ga
     int took = 0;
     float d = SDL_GetWindowPixelDensity(s_win);
     switch (e->type) {
-#ifdef __ANDROID__
     case SDL_EVENT_FINGER_DOWN: case SDL_EVENT_FINGER_MOTION: case SDL_EVENT_FINGER_UP: case SDL_EVENT_FINGER_CANCELED: {
         extern volatile int port_first_run_open;
         static uint64_t one; static int held;     /* in a menu the first finger is the mouse */
         int x = (int)(e->tfinger.x * (float)s_w), y = (int)(e->tfinger.y * (float)s_h), down = e->type == SDL_EVENT_FINGER_DOWN;
-        if (held || port_first_run_open || cs_overlay_active()) {
+        if (held || s_plain || port_first_run_open || cs_overlay_active()) {
             port_touch_release();
             if (down && !held) { held = 1; one = e->tfinger.fingerID; port_ui_mouse(x, y, 0, 0, 0); port_ui_mouse(x, y, 1, 1, 0); }
             else if (held && one == e->tfinger.fingerID) {
@@ -253,10 +254,14 @@ static void on_event(const SDL_Event *e)         /* the menus first, then the ga
             }
         } else if (port_touch_event(e, s_w, s_h) == 2) { port_ui_key(VK_F1, 1, 1, NULL); port_ui_key(VK_F1, 1L | 3L << 30, 0, NULL); }
         return; }
+#ifdef __ANDROID__
+    case SDL_EVENT_SENSOR_UPDATE: port_gyro_event(&e->sensor); return;
 #endif
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: {
         int down = e->type == SDL_EVENT_KEY_DOWN, vk = e->key.key == SDLK_AC_BACK ? VK_F1 : vk_of(e->key.key);
         long l = 1L | (e->key.repeat || !down ? 1L << 30 : 0) | (e->key.mod & SDL_KMOD_ALT ? 1L << 29 : 0) | (down ? 0 : 1L << 31);
+        if (port_touch_editing() && (vk == VK_F1 || vk == VK_ESCAPE)) { if (down && !e->key.repeat) port_touch_edit_done(); return; }
+        if (s_plain && down && vk == VK_F1) vk = VK_ESCAPE;
         if (vk) took = port_ui_key((unsigned)vk, l, down, NULL);
         break; }
     case SDL_EVENT_MOUSE_MOTION:
@@ -292,12 +297,68 @@ static bool next_event(SDL_Event *e, int ms)
 #define next_event SDL_WaitEventTimeout
 #endif
 
+/* A window without the game or a graphics card: Setup and the settings program (port/src/setup.c, config/config.c), whose
+ * own pages fill it. Drawn by the processor. */
+static int s_drawn, s_exposed;
+static void plain_show(void)
+{
+    SDL_Surface *d = SDL_GetWindowSurface(s_win);
+    PortLayer p[16];
+    int i, n;
+    if (!d) return;
+    s_exposed = 0;
+    port_ui_lock();
+    n = port_ui_layers(p, 16);
+    for (i = 0; i < n; i++) {
+        SDL_Surface *s = SDL_CreateSurfaceFrom(p[i].w, p[i].h, p[i].opaque ? SDL_PIXELFORMAT_XRGB8888 : SDL_PIXELFORMAT_ARGB8888, (void *)p[i].px, p[i].w * 4);
+        SDL_Rect at = { p[i].x, p[i].y, p[i].w, p[i].h };
+        if (!s) continue;
+        SDL_SetSurfaceBlendMode(s, p[i].opaque ? SDL_BLENDMODE_NONE : SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+        SDL_BlitSurface(s, NULL, d, &at);
+        SDL_DestroySurface(s);
+    }
+    port_ui_unlock();
+    SDL_UpdateWindowSurface(s_win);
+}
+/* A controller works the pages as the keys do. */
+static void plain_pad(void)
+{
+    static const struct { unsigned bit, vk; } K[] = { { 0x0001, VK_UP }, { 0x0002, VK_DOWN }, { 0x0004, VK_LEFT }, { 0x0008, VK_RIGHT }, { 0x1000, VK_RETURN }, { 0x2000, VK_ESCAPE }, { 0x0100, VK_PRIOR }, { 0x0200, VK_NEXT } };
+    static unsigned was = ~0u;
+    static Uint64 again;
+    extern DWORD xbox_InputHostPad(DWORD port, void *state);
+    struct { DWORD n; WORD b; BYTE lt, rt; SHORT lx, ly, rx, ry; } x;
+    unsigned b, i;
+    memset(&x, 0, sizeof x);
+    if (xbox_InputHostPad(0, &x)) { was = 0; return; }
+    b = x.b;
+    if (x.ly > 16000) b |= 1; if (x.ly < -16000) b |= 2; if (x.lx < -16000) b |= 4; if (x.lx > 16000) b |= 8;
+    if (b != was) again = SDL_GetTicks() + 350;
+    for (i = 0; i < 8; i++) if (b & K[i].bit && (!(was & K[i].bit) || (i < 4 && SDL_GetTicks() >= again))) {
+        port_ui_key(K[i].vk, 1, 1, NULL); port_ui_key(K[i].vk, 1L | 3L << 30, 0, NULL);
+        if (was & K[i].bit) again = SDL_GetTicks() + 110;
+    }
+    was = b;
+}
+int port_open_folder(const char *path)
+{
+    char u[1200], b[1100];
+    snprintf(u, sizeof u, "file://%s", port_path(path, b, sizeof b));
+    return SDL_OpenURL(u);
+}
+int port_plain_main(int (*guest)(void), const char *title)
+{
+    s_plain = 1;
+    snprintf(s_title, sizeof s_title, "%s", title);
+    return port_window_main(guest);
+}
+
 int port_window_main(int (*guest)(void))
 {
     pthread_attr_t a;
     pthread_t th;
     SDL_Event e;
-    int w = 1280, h = 960, run = 1, tick = 0;
+    int w = s_plain ? 960 : 1280, h = s_plain ? 640 : 960, run = 1, tick = 0;
     const char *v = getenv("CS_WINDOW"), *f = getenv("CS_FULLSCREEN");
     const SDL_DisplayMode *m;
 
@@ -309,23 +370,24 @@ int port_window_main(int (*guest)(void))
     if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "[WIN] %s\n", SDL_GetError()); port_fatal("The game could not open a window."); return 1; }
     m = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
     if (v) sscanf(v, "%dx%d", &w, &h);
+    else if (s_plain) { if (m && (m->w < 1056 || m->h < 760)) { float k = m->w / 1056.0f < m->h / 760.0f ? m->w / 1056.0f : m->h / 760.0f; w = (int)(w * k); h = (int)(h * k); } }
     else if (m && m->h < 1080) { h = m->h * 3 / 4; w = h * 4 / 3; }
-    s_win = SDL_CreateWindow(s_title, w, h, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
+    s_win = SDL_CreateWindow(s_title, w, h, (s_plain ? 0 : SDL_WINDOW_VULKAN) | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
 #ifdef __ANDROID__
                              | SDL_WINDOW_FULLSCREEN
 #endif
                              );
     if (!s_win) { fprintf(stderr, "[WIN] %s\n", SDL_GetError()); port_fatal("The game needs a graphics card with a Vulkan driver."); return 1; }
     fprintf(stderr, "[WIN] %s, %s video, %dx%d\n", SDL_GetPlatform(), SDL_GetCurrentVideoDriver(), w, h);
-    SDL_DisableScreenSaver();
+    if (!s_plain) SDL_DisableScreenSaver();
     SDL_GetWindowSizeInPixels(s_win, &w, &h);
     s_w = w; s_h = h;
     port_ui_size(w, h, 1);
     if (f && *f == '1') s_full_req = 1;
     s_ev_wake = SDL_RegisterEvents(2); s_ev_done = s_ev_wake + 1;
     xbox_InputSdlInit();
-#ifdef __ANDROID__
     port_touch_start();
+#ifdef __ANDROID__
     { extern void (*xbox_bridge_gate)(void); xbox_bridge_gate = gate; }
 #endif
     s_loop = 1;
@@ -337,12 +399,15 @@ int port_window_main(int (*guest)(void))
     while (run) {
         if (next_event(&e, 10)) do {
             if (e.type == s_ev_wake) { s_wake = 0; continue; }
+            if (s_plain && e.type == SDL_EVENT_QUIT && port_ui_root()) { PostMessageA(port_ui_root(), WM_CLOSE, 0, 0); continue; }
             if (e.type == s_ev_done || e.type == SDL_EVENT_QUIT) { run = 0; break; }
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) { s_full_req = !s_full; continue; }
+            if (e.type == SDL_EVENT_WINDOW_EXPOSED || e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) s_exposed = 1;
             on_event(&e);
         } while (SDL_PollEvent(&e));
         if (!run) break;
         if (s_full_req >= 0) { SDL_SetWindowFullscreen(s_win, s_full_req != 0); s_full_req = -1; }
+        if (s_req_w > 0 && s_plain) s_req_w = 0;     /* it has its size */
         if (s_req_w > 0) { float d = SDL_GetWindowPixelDensity(s_win); SDL_SetWindowSize(s_win, (int)(s_req_w / d), (int)(s_req_h / d)); s_req_w = 0; }
         if (s_title_new) { pthread_mutex_lock(&s_mx); SDL_SetWindowTitle(s_win, s_req_title); s_title_new = 0; pthread_mutex_unlock(&s_mx); }
         if (s_flash) { s_flash = 0; if (!(SDL_GetWindowFlags(s_win) & SDL_WINDOW_INPUT_FOCUS)) SDL_FlashWindow(s_win, SDL_FLASH_UNTIL_FOCUSED); }
@@ -355,10 +420,17 @@ int port_window_main(int (*guest)(void))
             if (want != SDL_GetWindowRelativeMouseMode(s_win)) SDL_SetWindowRelativeMouseMode(s_win, want);
         }
         port_ui_size(w, h, !(SDL_GetWindowFlags(s_win) & SDL_WINDOW_MINIMIZED));
-        port_ui_tick();
+#ifdef __ANDROID__
+        if (tick % 25 == 0) port_gyro_tick(!s_bg);
+#endif
+        s_drawn = port_ui_tick();
         script_keys();
+        if (s_plain) { plain_pad(); if (port_ui_quitting()) break; if (s_drawn || s_exposed) plain_show(); }
     }
     fflush(stderr);
+#ifndef __ANDROID__
+    if (s_plain) { SDL_HideWindow(s_win); port_plain_end(); }
+#endif
 #ifdef __ANDROID__
     port_android_quit();
 #else

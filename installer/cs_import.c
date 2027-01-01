@@ -2,7 +2,7 @@
  * (Modelled on the Marvel vs. Capcom 2 recompilation's importer.)
  *
  *   cs_import <source> <dest_dir>
- *   cs_import --prepare <source> <dest_dir>   (RecompLauncher setup: see below)
+ *   cs_import --prepare [--game=<source>] --out=<dest_dir>   (RecompLauncher setup: see below)
  *
  * <source> is an Xbox disc image (.iso: a full Redump image or a plain XISO) or a
  * folder holding the game's files (the disc's root, with default.xbe). Only the files
@@ -12,7 +12,9 @@
  * --prepare is the RecompLauncher "prepare" step (recomplauncher.json): no window, progress as
  * "progress <0..1> <text>" lines, exit 0 only when <dest_dir> holds a complete, verified copy. The files
  * are written to a staging folder beside <dest_dir> and swapped in at the end, so a failed or
- * interrupted run never leaves a half-written game folder (an existing one is kept until then).
+ * interrupted run never leaves a half-written game folder (an existing one is kept until then). It runs again for
+ * every release: complete files stay as they are, and --game= is left out when the player no longer has the copy.
+ * A wrong copy is also told as "wrong-input game <why>", so the launcher asks for another.
  *
  * The game is translated from the title update (cert version 257), so after the copy default.xbe is
  * turned into the update's with cs_tu.xbepatch, found beside this program (tu_apply.c).
@@ -110,6 +112,29 @@ static int xbe_ok(const WCHAR *path)
     CloseHandle(f);
     return ok;
 }
+
+/* The title update's own default.xbe, in a folder set up before: its size and sum are in the patch (scripts/tu_patch.py). */
+static int xbe_updated(const WCHAR *path, unsigned long long *size)
+{
+    WCHAR patch[MAX_PATH], *sl;
+    unsigned char head[88], sum[32];
+    DWORD got = 0;
+    int ok = 0;
+    HANDLE f;
+    GetModuleFileNameW(NULL, patch, MAX_PATH);
+    if ((sl = wcsrchr(patch, L'\\')) != NULL) sl[1] = 0;
+    wcscat_s(patch, MAX_PATH, L"cs_tu.xbepatch");
+    f = CreateFileW(patch, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    ok = ReadFile(f, head, sizeof head, &got, NULL) && got == sizeof head && !memcmp(head, "CSTU", 4);
+    CloseHandle(f);
+    if (!ok || (f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL)) == INVALID_HANDLE_VALUE) return 0;
+    ok = sha256_file(f, sum) && !memcmp(sum, head + 52, 32);
+    CloseHandle(f);
+    *size = head[48] | (unsigned)head[49] << 8 | (unsigned)head[50] << 16 | (unsigned long long)head[51] << 24;
+    return ok;
+}
+static unsigned long long g_xbe_size;       /* not 0: the source's default.xbe is the update's, this long */
 
 /* copy len bytes from `in` (already positioned) to a new file at dest */
 static int write_out(const char *rel, HANDLE in, unsigned long long len, int count_progress)
@@ -233,8 +258,8 @@ static int copy_folder(const WCHAR *root)
         swprintf_s(src, MAX_PATH, L"%s\\%s", root, rel);
         in = CreateFileW(src, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         if (in == INVALID_HANDLE_VALUE) continue;
-        if (GetFileSizeEx(in, &sz) && (unsigned long long)sz.QuadPart == MANIFEST[i].size) {
-            if (!write_out(MANIFEST[i].path, in, MANIFEST[i].size, 1)) { CloseHandle(in); return 6; }
+        if (GetFileSizeEx(in, &sz) && (unsigned long long)sz.QuadPart == (g_xbe_size && !_stricmp(MANIFEST[i].path, "default.xbe") ? g_xbe_size : MANIFEST[i].size)) {
+            if (!write_out(MANIFEST[i].path, in, (unsigned long long)sz.QuadPart, 1)) { CloseHandle(in); return 6; }
             g_found_flag[i] = 1; g_found++;
         }
         CloseHandle(in);
@@ -290,7 +315,8 @@ static int run_import(const WCHAR *source, const WCHAR *destination)
         int r;
         if (!find_root(source, root)) { printf("ERROR default.xbe was not found in that folder.\n"); return 4; }
         swprintf_s(t, MAX_PATH, L"%s\\default.xbe", root);
-        if (!xbe_ok(t)) { printf("ERROR This is not the supported version of Counter-Strike (default.xbe differs).\n"); return 4; }
+        g_xbe_size = 0;
+        if (!xbe_ok(t) && !xbe_updated(t, &g_xbe_size)) { printf("ERROR This is not the supported version of Counter-Strike (default.xbe differs).\n"); return 4; }
         r = copy_folder(root);
         if (r) { printf("ERROR Could not write to the install folder.\n"); return r; }
     } else {
@@ -359,6 +385,34 @@ static void remove_tree(const WCHAR *dir)
     SHFileOperationW(&op);
 }
 
+static const char *why(int r)
+{
+    static const char *const T[8] = { "", "", "The disc image or folder could not be opened.", "That is not an Xbox disc image.",
+        "That is not the supported version of Counter-Strike (Xbox, USA).", "The disc image is damaged or incomplete.",
+        "The game files could not be written. Is the drive full?", "The title update could not be applied." };
+    return r >= 0 && r < 8 ? T[r] : "";
+}
+
+/* Every file there with its size, and default.xbe the update's (or made so from the disc's). */
+static int complete(const WCHAR *dir)
+{
+    WCHAR p[MAX_PATH], patch[MAX_PATH], *sl;
+    int i;
+    wcscpy_s(g_dest, MAX_PATH, dir);
+    for (i = 0; i < MANIFEST_COUNT; i++) {
+        WIN32_FILE_ATTRIBUTE_DATA a;
+        dest_path(MANIFEST[i].path, p);
+        if (!GetFileAttributesExW(p, GetFileExInfoStandard, &a) || (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+        if (((unsigned long long)a.nFileSizeHigh << 32 | a.nFileSizeLow) != MANIFEST[i].size &&
+            _stricmp(MANIFEST[i].path, "default.xbe")) return 0;
+    }
+    dest_path("default.xbe", p);
+    GetModuleFileNameW(NULL, patch, MAX_PATH);
+    if ((sl = wcsrchr(patch, L'\\')) != NULL) sl[1] = 0;
+    wcscat_s(patch, MAX_PATH, L"cs_tu.xbepatch");
+    return tu_apply_file(p, patch) >= 0;
+}
+
 static int sdk_prepare(const WCHAR *source, const WCHAR *destination)
 {
     WCHAR dest[MAX_PATH], stage[MAX_PATH], backup[MAX_PATH], parent[MAX_PATH], *sl;
@@ -373,11 +427,18 @@ static int sdk_prepare(const WCHAR *source, const WCHAR *destination)
     wcscpy_s(parent, MAX_PATH, dest);
     sl = wcsrchr(parent, L'\\');
     if (sl) { *sl = 0; SHCreateDirectoryExW(NULL, parent, NULL); }
-    puts("progress 0.02 Checking your Xbox game source");
+    if (complete(dest)) { puts("progress 1 Already set up"); return 0; }
+    if (!source || !*source) { puts("The game files are not complete. Choose your disc image or folder again."); return 2; }
+    puts("progress 0.02 Checking your copy of the game");
     fflush(stdout);
     remove_tree(stage);                              /* left over from an interrupted run */
     r = run_import(source, stage);
-    if (r) { remove_tree(stage); return r; }
+    if (r) {
+        remove_tree(stage);
+        if (r < 6) printf("wrong-input game %s\n", why(r));
+        puts(why(r));
+        return r;
+    }
     attr = GetFileAttributesW(dest);
     if (attr != INVALID_FILE_ATTRIBUTES) {
         if (!(attr & FILE_ATTRIBUTE_DIRECTORY) || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
@@ -400,7 +461,16 @@ static int sdk_prepare(const WCHAR *source, const WCHAR *destination)
 
 int wmain(int argc, wchar_t **argv)
 {
-    if (argc == 4 && !wcscmp(argv[1], L"--prepare")) return sdk_prepare(argv[2], argv[3]);
-    if (argc < 3) { printf("usage: cs_import <iso or folder> <dest folder> | --prepare <iso or folder> <dest folder>\n"); return 2; }
+    if (argc >= 2 && !wcscmp(argv[1], L"--prepare")) {
+        const WCHAR *src = NULL, *out = NULL;
+        int i;
+        for (i = 2; i < argc; i++) {
+            if (!wcsncmp(argv[i], L"--game=", 7)) src = argv[i] + 7;
+            else if (!wcsncmp(argv[i], L"--out=", 6)) out = argv[i] + 6;
+        }
+        if (!out || !*out) { puts("--out=<folder> is missing."); return 6; }
+        return sdk_prepare(src, out);
+    }
+    if (argc < 3) { printf("usage: cs_import <iso or folder> <dest folder> | --prepare [--game=<iso or folder>] --out=<dest folder>\n"); return 2; }
     return run_import(argv[1], argv[2]);
 }

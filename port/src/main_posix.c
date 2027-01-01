@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <time.h>
 #include <locale.h>
 #include <pthread.h>
 #include <signal.h>
@@ -39,6 +41,7 @@ extern char __executable_start[] __attribute__((weak));
 
 static char s_game[1024];
 static void *s_xbe;
+const char *port_game_dir(void) { return s_xbe ? s_game : NULL; }
 static size_t s_xbe_size;
 
 static void *flusher(void *u) { (void)u; for (;;) { usleep(250000); fflush(stderr); } return NULL; }
@@ -176,7 +179,7 @@ static int guest_main(void)
         extern int port_first_run(const char *dest);
         const char *h = getenv("RECOMP_HEADLESS");
         if (h && *h && *h != '0') { port_fatal("The game files are missing."); return 1; }
-        snprintf(s_game, sizeof s_game, "%s/CounterStrikeXB/game_files", getenv("LOCALAPPDATA"));
+        snprintf(s_game, sizeof s_game, "%s/game_files", getenv("CS_DATA_DIR"));
         if (!port_first_run(s_game) || !load_xbe(s_game)) return 1;
         x = (const uint8_t *)s_xbe;
     }
@@ -223,28 +226,65 @@ static int guest_main(void)
     return 0;
 }
 
-/* The player's folder, CounterStrikeXB in $XDG_DATA_HOME or ~/.local/share: settings.ini and keymap.ini (cs_settings_path
- * asks for LOCALAPPDATA), and the saves in it, as on Windows. */
-static void player_folders(void)
+/* The player's folder (CS_DATA_DIR, which cs_data_dir asks for): settings.ini, keymap.ini, the saves, the shader cache
+ * and the logs. The one RecompLauncher gives, else the one beside the AppImage, else the player's own (win_extra.c,
+ * GetModuleFileNameA). Android's is set before this (android.c). */
+void port_player_folders(void)
 {
-    const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
-    char d[1024], p[1100];
-    if (!getenv("LOCALAPPDATA")) {
-        if (x && *x == '/') snprintf(d, sizeof d, "%s", x);
-        else {
-            snprintf(d, sizeof d, "%s/.local", h && *h ? h : "."); mkdir(d, 0755);
-            snprintf(d, sizeof d, "%s/.local/share", h && *h ? h : ".");
-        }
-        mkdir(d, 0755);
-        setenv("LOCALAPPDATA", d, 1);
-    }
+    char d[1024], p[1100], *s;
+    if (!getenv("CS_DATA_DIR") && getenv("LOCALAPPDATA")) {        /* tests */
+        snprintf(d, sizeof d, "%s/CounterStrikeXB", getenv("LOCALAPPDATA")); setenv("CS_DATA_DIR", d, 1);
+    } else if (!getenv("CS_DATA_DIR")) {
+        GetModuleFileNameA(NULL, d, sizeof d);
+        if ((s = strrchr(d, '\\')) != NULL) *s = 0;
+        setenv("CS_DATA_DIR", d, 1);
+    } else snprintf(d, sizeof d, "%s", getenv("CS_DATA_DIR"));
+    mkdir(d, 0755);
     if (!getenv("CS_SAVE_ROOT")) {
-        snprintf(p, sizeof p, "%s/CounterStrikeXB", getenv("LOCALAPPDATA")); mkdir(p, 0755);
-        snprintf(p, sizeof p, "%s/CounterStrikeXB/SaveData", getenv("LOCALAPPDATA")); mkdir(p, 0755);
+        snprintf(p, sizeof p, "%s/SaveData", d); mkdir(p, 0755);
         setenv("CS_SAVE_ROOT", p, 1); setenv("RECOMP_SAVE_DIR", p, 1);
     }
-    if (!getenv("RECOMP_DISK_CONFIG")) { snprintf(p, sizeof p, "%s/CounterStrikeXB/drive_config.bin", getenv("LOCALAPPDATA")); setenv("RECOMP_DISK_CONFIG", p, 1); }
+    if (!getenv("RECOMP_DISK_CONFIG")) { snprintf(p, sizeof p, "%s/drive_config.bin", d); setenv("RECOMP_DISK_CONFIG", p, 1); }
 }
+
+#if defined(CS_RELEASE) && !defined(__ANDROID__)
+/* What the game says also goes to logs/cs-<date>-<time>.log, the newest five kept (as on Windows, cs_diag.c). Through a
+ * pipe, so a terminal still shows it. */
+#include <dirent.h>
+static int s_log_rd, s_log_fd, s_log_tty;
+static void *log_pump(void *u)
+{
+    char b[4096];
+    ssize_t k;
+    (void)u;
+    while ((k = read(s_log_rd, b, sizeof b)) > 0) { if (write(s_log_fd, b, (size_t)k) < 0) {} if (s_log_tty >= 0 && write(s_log_tty, b, (size_t)k) < 0) {} }
+    return NULL;
+}
+static int log_only(const struct dirent *e) { size_t n = strlen(e->d_name); return !strncmp(e->d_name, "cs-", 3) && n > 4 && !strcmp(e->d_name + n - 4, ".log"); }
+static void log_start(void)
+{
+    char d[1100], p[1200], t[32];
+    struct dirent **l = NULL;
+    time_t now = time(NULL);
+    pthread_t th;
+    int i, n, fd[2];
+    snprintf(d, sizeof d, "%s/logs", getenv("CS_DATA_DIR")); mkdir(d, 0755);
+    n = scandir(d, &l, log_only, alphasort);
+    for (i = 0; i < n; i++) { if (i < n - 4) { snprintf(p, sizeof p, "%s/%s", d, l[i]->d_name); unlink(p); } free(l[i]); }
+    free(l);
+    strftime(t, sizeof t, "%Y%m%d-%H%M%S", localtime(&now));
+    snprintf(p, sizeof p, "%s/cs-%s.log", d, t);
+    s_log_fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (s_log_fd < 0) return;
+    if (!isatty(2)) { dup2(s_log_fd, 1); dup2(s_log_fd, 2); return; }      /* no one reads a terminal: straight to the file, whole after a crash */
+    s_log_tty = fcntl(2, F_DUPFD_CLOEXEC, 3);
+    if (pipe(fd)) return;
+    s_log_rd = fd[0];
+    if (pthread_create(&th, NULL, log_pump, NULL)) return;
+    pthread_detach(th);
+    dup2(fd[1], 1); dup2(fd[1], 2); close(fd[1]);
+}
+#endif
 
 int cs_port_main(int argc, char **argv)
 {
@@ -265,7 +305,10 @@ int cs_port_main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, errbuf, _IOFBF, sizeof errbuf);
     if (!pthread_create(&th, NULL, flusher, NULL)) pthread_detach(th);
-    player_folders();
+    port_player_folders();
+#if defined(CS_RELEASE) && !defined(__ANDROID__)
+    log_start();
+#endif
     cs_diag_build_line();
     for (i = 0; i < sizeof defs / sizeof defs[0]; i++) if (!getenv(defs[i][0])) setenv(defs[i][0], defs[i][1], 1);
     { const char *sd = getenv("RECOMP_STALL_DUMP"); if (sd && atoi(sd) > 0) cs_diag_start((unsigned)atoi(sd), 1); else cs_diag_start(10, 0); }
@@ -274,9 +317,10 @@ int cs_port_main(int argc, char **argv)
     if ((s = strrchr(dir, '\\')) != NULL || (s = strrchr(dir, '/')) != NULL) *s = 0;
     if (e && *e) { snprintf(s_game, sizeof s_game, "%s", e); load_xbe(s_game); }
     if (!s_xbe) { snprintf(s_game, sizeof s_game, "%s/game_files", dir); load_xbe(s_game); }
+    if (!s_xbe && getenv("APPDIR")) { snprintf(s_game, sizeof s_game, "%s/game_files", getenv("APPDIR")); load_xbe(s_game); }     /* RecompLauncher's {install}/game_files */
     if (!s_xbe) { snprintf(s_game, sizeof s_game, "game_files"); load_xbe(s_game); }
 
-    if (!s_xbe) { snprintf(s_game, sizeof s_game, "%s/CounterStrikeXB/game_files", getenv("LOCALAPPDATA")); load_xbe(s_game); }
+    if (!s_xbe) { snprintf(s_game, sizeof s_game, "%s/game_files", getenv("CS_DATA_DIR")); load_xbe(s_game); }
 
     if (h && *h && *h != '0') return guest_main();
     return port_window_main(guest_main);
@@ -284,6 +328,70 @@ int cs_port_main(int argc, char **argv)
 
 #ifndef __ANDROID__
 int port_prepare(int argc, char **argv);
-int main(int argc, char **argv) { return argc > 1 && !strcmp(argv[1], "--prepare") ? port_prepare(argc, argv) : cs_port_main(argc, argv); }
-void port_fatal(const char *text) { fprintf(stderr, "%s\n", text); fflush(stderr); }
+int port_live_headless(char *const *files, int n);
+int port_config_main(void);                     /* config/config.c */
+int port_setup(void);
+int port_setup_headless(int argc, char **argv);
+
+/* Are the game files where cs_port_main will look? Nothing is made by asking. */
+static int game_here(void)
+{
+    const char *img = getenv("APPIMAGE"), *own = getenv("RECOMPLAUNCHER_DATA"), *g = getenv("CS_GAME_DIR"), *d = getenv("CS_DATA_DIR"), *a = getenv("APPDIR");
+    char p[1200], b[1024];
+    int n = 0;
+#define TRY(...) do { snprintf(p, sizeof p, __VA_ARGS__); n |= !access(p, R_OK); } while (0)
+    if (g && *g) TRY("%s/default.xbe", g);
+    if (d && *d) TRY("%s/game_files/default.xbe", d);
+    if (own && *own) TRY("%s/game_files/default.xbe", own);
+    if (a && *a) TRY("%s/game_files/default.xbe", a);
+    if (img && *img && strlen(img) < sizeof b) { strcpy(b, img); *strrchr(b, '/') = 0; TRY("%s/CounterStrikeXB/game_files/default.xbe", b); TRY("%s/game_files/default.xbe", b); }
+    if (!img) { ssize_t k = readlink("/proc/self/exe", b, sizeof b - 1); if (k > 0) { b[k] = 0; *strrchr(b, '/') = 0; TRY("%s/game_files/default.xbe", b); } }
+    TRY("game_files/default.xbe");
+    { const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME"); if (x && *x) TRY("%s/CounterStrikeXB/game_files/default.xbe", x); else TRY("%s/.local/share/CounterStrikeXB/game_files/default.xbe", h ? h : ""); }
+#undef TRY
+    return n;
+}
+
+int main(int argc, char **argv)
+{
+    int i, mode = 0, launcher = getenv("RECOMPLAUNCHER") != NULL;
+    if (argc > 1 && !strcmp(argv[1], "--prepare")) return port_prepare(argc, argv);
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--insignia")) { port_player_folders(); return port_live_headless(argv + i + 1, argc - i - 1); }
+        if (!strncmp(argv[i], "--install", 9)) return port_setup_headless(argc, argv);
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) mode = 'h';
+        else if (!strcmp(argv[i], "--setup")) mode = 's';
+        else if (!strcmp(argv[i], "--settings")) mode = 'c';
+        else if (!strcmp(argv[i], "--play")) mode = 'p';
+    }
+    if (mode == 'h') {
+        puts("Counter-Strike XB: Counter-Strike for the Xbox, native on Linux.\n\n"
+             "  (nothing)              play, or open Setup where the game is not installed yet\n"
+             "  --setup                open Setup: install, update, repair\n"
+             "  --settings             the settings, without the game\n"
+             "  --play                 play, never Setup\n"
+             "  --install <folder> [--iso <disc image or folder>] [--no-menu] [--desktop] [--steam] [--textures]\n"
+             "                         install without a window\n"
+             "  --prepare [--game=<disc image or folder>] --out=<folder>\n"
+             "                         only the game files (RecompLauncher)\n\n"
+             "  --insignia <files>     your own Xbox's identity for Xbox Live (Insignia): eeprom.bin with\n"
+             "                         hddinfo.txt or its BIOS and MCPX boot ROM, and a copy of its drive\n\n"
+             "Settings, saves and logs are in the CounterStrikeXB folder beside the AppImage.");
+        return 0;
+    }
+    if (launcher && mode == 's') mode = 0;      /* it sets the game up itself */
+    if (!getenv("CS_LAUNCH_PAGE") && mode != 'p') {
+        int here = game_here();
+        if (!here && launcher) { fprintf(stderr, "The game files are not there. Set the game up again in RecompLauncher (Set Up Again).\n"); return 20; }
+        if (mode == 's' || !here) return port_setup();
+        if (mode == 'c') { port_player_folders(); return port_plain_main(port_config_main, "Counter-Strike XB Settings"); }
+    }
+    return cs_port_main(argc, argv);
+}
+#include <SDL3/SDL.h>
+void port_fatal(const char *text)
+{
+    fprintf(stderr, "%s\n", text); fflush(stderr);
+    if (!getenv("RECOMP_HEADLESS")) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Counter-Strike XB", text, NULL);
+}
 #endif

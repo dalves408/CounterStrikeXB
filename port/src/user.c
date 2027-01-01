@@ -480,6 +480,21 @@ int ToUnicode(UINT vk, UINT scan, const BYTE *ks, WCHAR *out, int n, UINT f)
     return 1;
 }
 int port_ui_quitting(void) { return s_quit; }
+static HWND s_capture;                                 /* only remembered: the one window has the mouse anyway */
+HWND SetCapture(HWND h) { HWND o = s_capture; s_capture = h; return o; }
+HWND GetCapture(void) { return s_capture; }
+BOOL ReleaseCapture(void) { s_capture = NULL; return TRUE; }
+int MessageBoxA(HWND h, LPCSTR text, LPCSTR title, UINT f)
+{
+    static const SDL_MessageBoxButtonData OK[] = { { 3, IDOK, "OK" } }, YNC[] = { { 2, IDCANCEL, "Cancel" }, { 0, IDNO, "No" }, { 1, IDYES, "Yes" } };
+    SDL_MessageBoxData d;
+    int r = IDCANCEL;
+    (void)h;
+    memset(&d, 0, sizeof d);
+    d.flags = f & MB_ICONERROR ? SDL_MESSAGEBOX_ERROR : SDL_MESSAGEBOX_INFORMATION; d.title = title; d.message = text;
+    if ((f & 15) == MB_YESNOCANCEL) { d.buttons = YNC; d.numbuttons = 3; } else { d.buttons = OK; d.numbuttons = 1; }
+    return SDL_ShowMessageBox(&d, &r) && r > 0 ? r : IDCANCEL;
+}
 HWND SetFocus(HWND h)
 {
     Wnd *w, *old;

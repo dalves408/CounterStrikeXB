@@ -1,62 +1,79 @@
 /* cs_settings.c -- settings.ini for the game and config.exe (see cs_settings.h). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "cs_settings.h"
+#include "cs_options.h"
 #include "cs_render.h"
 
 const int CS_SET_RATE_HZ[CS_SET_RATES] = { 30, 60, 72 };
 const int CS_SET_MSAA_N[CS_SET_MSAAS] = { 1, 2, 4, 8 };
 const int CS_SET_ANISO_N[CS_SET_ANISOS] = { 1, 2, 4, 8, 16 };
 const int CS_SET_SCALE_X2[CS_SET_SCALES] = { 2, 4, 6, 8, 9, 10 };
-const int CS_SET_SENS_PCT[CS_SET_SENSES] = { 50, 75, 100, 150, 200, 300 };
-const char *const CS_SET_SENS_TEXT[CS_SET_SENSES] = { "0.5x", "0.75x", "1x", "1.5x", "2x", "3x" };
-const char *const CS_SET_SCALE_TEXT[CS_SET_SCALES] = {
-    "1x  (480p)", "2x  (1080p)", "3x  (1440p)", "4x  (4K, lighter)", "4.5x  (4K)", "5x  (4K, sharpest)" };
-const char *const CS_SET_RATE_TEXT[CS_SET_RATES] = {
-    "30", "60", "72" };
-const char *const CS_SET_MSAA_TEXT[CS_SET_MSAAS] = { "Off", "2x MSAA", "4x MSAA", "8x MSAA" };
-const char *const CS_SET_ANISO_TEXT[CS_SET_ANISOS] = { "Off", "2x", "4x", "8x", "16x" };
-const char *const CS_SET_VOICE_TEXT[3] = { "Off", "Always on", "Push to talk" };
-const char *const CS_SET_RENDER_TEXT[CS_RENDERERS] = { "Vulkan", "Direct3D 11" };
 
 CsSettings g_cs_settings;
 
 void cs_settings_defaults(CsSettings *s)
 {
-    s->scale_x2 = 2;
-    s->fullscreen = 1;      /* a fresh install starts fullscreen; settings.ini keeps the player's choice */
-    s->stretch = 0;
+    int i;
+    memset(s, 0, sizeof *s);
+    for (i = 0; i < cs_option_count; i++)
 #ifdef __ANDROID__
-    s->widescreen = 1;      /* no phone or tablet to speak of is 4:3 */
+        if (cs_options[i].n) cs_option_put(s, &cs_options[i], cs_options[i].def_android);
 #else
-    s->widescreen = 0;
+        if (cs_options[i].n) cs_option_put(s, &cs_options[i], cs_options[i].def);
 #endif
-    s->vsync = 0;
-    s->frame_rate = 60;
-    s->msaa = 1;
-    s->aniso = 1;
-    s->hires = 1;
-    s->renderer = CS_RENDER_VULKAN;     /* cs_render.c: Direct3D 11 where it cannot run */
-    s->mouse_aim = 0;
-    s->mouse_sens = 100;
-    s->mouse_invert = 0;
-    s->other_pads = 1;
-    s->voice = 0;           /* the microphone stays off until the player turns it on */
+}
+
+/* One folder for everything the game writes. In this order: CS_DATA_DIR (the Linux and Android start-up sets it);
+ * the folder RecompLauncher gives (RECOMPLAUNCHER_DATA), or that same folder beside the program, for config.exe started
+ * by hand in the launcher's copy; "data" beside the program when portable.txt is there; %LOCALAPPDATA%\CounterStrikeXB. */
+int cs_data_dir(char *out, unsigned n)
+{
+    static const char *const VARS[] = { "CS_DATA_DIR", "RECOMPLAUNCHER_DATA" };
+    char base[MAX_PATH];
+    DWORD got;
+    int i;
+    for (i = 0; i < 2; i++) {
+        got = GetEnvironmentVariableA(VARS[i], base, sizeof base);
+        if (got && got < sizeof base - 48) { snprintf(out, n, "%s", base); return 1; }
+    }
+#ifdef _WIN32
+    {
+        char p[MAX_PATH + 24], *slash;
+        DWORD a;
+        got = GetModuleFileNameA(NULL, base, sizeof base);
+        if (got && got < sizeof base - 48 && (slash = strrchr(base, '\\')) != NULL) {
+            *slash = 0;
+            snprintf(p, sizeof p, "%s\\recompdata", base);
+            a = GetFileAttributesA(p);
+            if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) { snprintf(out, n, "%s", p); return 1; }
+            snprintf(p, sizeof p, "%s\\portable.txt", base);
+            if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) { snprintf(out, n, "%s\\data", base); return 1; }
+        }
+    }
+#endif
+    got = GetEnvironmentVariableA("LOCALAPPDATA", base, sizeof base);
+    if (!got || got >= sizeof base - 48)
+        return 0;
+    snprintf(out, n, "%s\\CounterStrikeXB", base);
+    return 1;
 }
 
 int cs_settings_path(const char *name, char *out, unsigned n, int make_dir)
 {
-    char base[MAX_PATH];
-    DWORD got = GetEnvironmentVariableA("LOCALAPPDATA", base, sizeof base);
-    if (!got || got >= sizeof base - 48)
+    char dir[MAX_PATH];
+    if (!cs_data_dir(dir, sizeof dir))
         return 0;
-    snprintf(out, n, "%s\\CounterStrikeXB", base);
     if (make_dir)
-        CreateDirectoryA(out, NULL);
-    snprintf(out, n, "%s\\CounterStrikeXB\\%s", base, name);
+        CreateDirectoryA(dir, NULL);
+#ifdef _WIN32
+    snprintf(out, n, "%s\\%s", dir, name);
+#else                                               /* also for the callers that open it with the system's own fopen */
+    snprintf(out, n, "%s/%s", dir, name);
+#endif
     return 1;
 }
 
@@ -71,55 +88,34 @@ int cs_settings_index(const int *list, int n, int v)
     return best;
 }
 
-static int get(const char *path, const char *key, int def)
-{
-    return (int)GetPrivateProfileIntA("display", key, def, path);
-}
-
+/* What settings.ini says is one of the choices' words, or a number: then the nearest choice. */
 void cs_settings_load(CsSettings *s)
 {
-    char path[MAX_PATH];
+    char path[MAX_PATH], v[32], *end;
+    int i, k;
+    unsigned seen = 0;
     cs_settings_defaults(s);
     if (!cs_settings_path("settings.ini", path, sizeof path, 0))
         return;
-    {   /* "1".."5" or "4.5": the nearest offered scale */
-        char v[16];
-        GetPrivateProfileStringA("display", "resolution_scale", "1", v, sizeof v, path);
-        s->scale_x2 = CS_SET_SCALE_X2[cs_settings_index(CS_SET_SCALE_X2, CS_SET_SCALES, (int)(atof(v) * 2.0 + 0.5))];
+    for (i = 0; i < cs_option_count; i++) {
+        const CsOption *o = &cs_options[i];
+        double x, best = 1e9;
+        int at = -1;
+        if (!o->n) continue;
+        GetPrivateProfileStringA(o->section, o->key, "", v, sizeof v, path);
+        if (!v[0]) continue;
+        x = strtod(v, &end);
+        for (k = 0; k < o->n && at < 0; k++) if (!_stricmp(v, o->choice[k].ini)) at = k;
+        if (at < 0 && end != v) {
+            if (cs_option_is(o, "frame-rate") && x <= 0) x = 72;      /* uncapped, before 1.0.4 */
+            for (k = 0; k < o->n; k++) { double d = fabs(atof(o->choice[k].ini) - x); if (d < best) { best = d; at = k; } }
+        }
+        if (at >= 0) cs_option_put(s, o, o->choice[at].value);
     }
-    s->fullscreen = get(path, "fullscreen", s->fullscreen) != 0;
-    s->stretch = get(path, "stretch", s->stretch) != 0;
-    s->widescreen = get(path, "widescreen", s->widescreen) > 0;   /* older 1 (16:9) and 2 (16:10): on */
-    s->vsync = get(path, "vsync", s->vsync) != 0;
-    {   /* 72 is the game's own limit: older choices above it, and uncapped (0), are 72 */
-        int r = get(path, "frame_rate", s->frame_rate);
-        if (r <= 0 || r > 72) r = 72;
-        s->frame_rate = CS_SET_RATE_HZ[cs_settings_index(CS_SET_RATE_HZ, CS_SET_RATES, r)];
-    }
-    s->msaa = CS_SET_MSAA_N[cs_settings_index(CS_SET_MSAA_N, CS_SET_MSAAS, get(path, "msaa", s->msaa))];
-    s->aniso = CS_SET_ANISO_N[cs_settings_index(CS_SET_ANISO_N, CS_SET_ANISOS, get(path, "anisotropy", s->aniso))];
-    s->hires = get(path, "hires_textures", s->hires) != 0;
-    {
-        char v[16];
-        GetPrivateProfileStringA("display", "renderer", "", v, sizeof v, path);
-        if (!_stricmp(v, "vulkan")) s->renderer = CS_RENDER_VULKAN;
-        else if (!_stricmp(v, "d3d11")) s->renderer = CS_RENDER_D3D11;
-    }
-    s->mouse_aim = GetPrivateProfileIntA("input", "mouse_aim", s->mouse_aim, path) != 0;
-    s->mouse_sens = CS_SET_SENS_PCT[cs_settings_index(CS_SET_SENS_PCT, CS_SET_SENSES,
-                                    (int)GetPrivateProfileIntA("input", "mouse_sensitivity", s->mouse_sens, path))];
-    s->mouse_invert = GetPrivateProfileIntA("input", "mouse_invert", s->mouse_invert, path) != 0;
-    s->other_pads = GetPrivateProfileIntA("input", "other_controllers", s->other_pads, path);
-    if (s->other_pads < 1 || s->other_pads > 2) s->other_pads = 1;     /* 0: "Xbox only" of 1.0.7 and before */
-    s->voice = GetPrivateProfileIntA("input", "voice_chat", s->voice, path);
-    if (s->voice < 0 || s->voice > 2) s->voice = 0;
-}
-
-static int put(const char *path, const char *key, int v)
-{
-    char val[16];
-    snprintf(val, sizeof val, "%d", v);
-    return WritePrivateProfileStringA("display", key, val, path) != 0;
+    for (i = 0; i < CS_PAD_ACTIONS; i++) seen |= 1u << (s->pad[i] & 31);
+    if (seen != (1u << CS_PAD_ACTIONS) - 1)                 /* a button twice, another nowhere: written by hand */
+        for (i = 0; i < cs_option_count; i++)
+            if (cs_options[i].section && !strcmp(cs_options[i].section, "pad")) cs_option_put(s, &cs_options[i], cs_options[i].def);
 }
 
 /* settings.ini's last write time as this program last read or wrote it, so a
@@ -154,38 +150,25 @@ int cs_settings_changed_on_disk(CsSettings *out)
 int cs_settings_save(const CsSettings *s)
 {
     char path[MAX_PATH];
-    int ok;
+    int ok, i;
     if (!cs_settings_path("settings.ini", path, sizeof path, 1))
         return 0;
-    {
-        char v[16];
-        snprintf(v, sizeof v, (s->scale_x2 & 1) ? "%d.5" : "%d", s->scale_x2 / 2);
-        ok = WritePrivateProfileStringA("display", "resolution_scale", v, path) != 0;
+    ok = 1;
+    for (i = 0; i < cs_option_count; i++) {
+        const CsOption *o = &cs_options[i];
+        const char *want;
+        char now[32];
+        if (!o->n || !cs_option_here(o, 1)) continue;
+        want = o->choice[cs_option_index(o, cs_option_value(s, o))].ini;
+        GetPrivateProfileStringA(o->section, o->key, "", now, sizeof now, path);
+        if (strcmp(now, want)) ok &= WritePrivateProfileStringA(o->section, o->key, want, path) != 0;    /* each write is the whole file */
     }
-    ok &= put(path, "fullscreen", s->fullscreen);
-    ok &= put(path, "stretch", s->stretch);
-    ok &= put(path, "widescreen", s->widescreen);
-    ok &= put(path, "vsync", s->vsync);
-    ok &= put(path, "frame_rate", s->frame_rate);
-    ok &= put(path, "msaa", s->msaa);
-    ok &= put(path, "anisotropy", s->aniso);
-    ok &= put(path, "hires_textures", s->hires);
 #ifdef _WIN32
-    ok &= WritePrivateProfileStringA("display", "renderer", s->renderer == CS_RENDER_VULKAN ? "vulkan" : "d3d11", path) != 0;
     {   /* a driver that failed gets another chance once the player has saved (cs_render.c) */
         char mark[MAX_PATH];
         if (cs_settings_path(CS_RENDER_MARK, mark, sizeof mark, 0)) DeleteFileA(mark);
     }
 #endif
-    {
-        char v[16];
-        ok &= WritePrivateProfileStringA("input", "mouse_aim", s->mouse_aim ? "1" : "0", path) != 0;
-        snprintf(v, sizeof v, "%d", s->mouse_sens);
-        ok &= WritePrivateProfileStringA("input", "mouse_sensitivity", v, path) != 0;
-        ok &= WritePrivateProfileStringA("input", "mouse_invert", s->mouse_invert ? "1" : "0", path) != 0;
-        ok &= WritePrivateProfileStringA("input", "other_controllers", s->other_pads == 2 ? "2" : "1", path) != 0;
-        ok &= WritePrivateProfileStringA("input", "voice_chat", s->voice == 0 ? "0" : s->voice == 2 ? "2" : "1", path) != 0;
-    }
     cs_settings_mark_seen();
     return ok;
 }

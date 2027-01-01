@@ -20,9 +20,12 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
+    <!-- cloud saves by RecompLauncher (java/com/recomplauncher/savedoor, its own file, unchanged) -->
+    <queries><package android:name="com.recomplauncher.app" /></queries>
+
     <application android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
-        android:banner="@mipmap/ic_launcher"
+        android:banner="@drawable/banner"
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:hardwareAccelerated="true"
@@ -46,5 +49,10 @@
         </activity>
         <activity android:name=".RestartActivity" android:exported="false" android:process=":restart"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <provider android:name="com.recomplauncher.savedoor.RecompSaveDoor"
+            android:authorities="org.counterstrikexb.recomp.recompsaves"
+            android:exported="true">
+            <meta-data android:name="recomplauncher.saves" android:value="{external}/CounterStrikeXB/SaveData/UDATA" />
+        </provider>
     </application>
 </manifest>

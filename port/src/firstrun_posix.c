@@ -15,6 +15,7 @@
 #include "cs_d3d11.h"
 #include "manifest.h"
 #include "sha256.h"
+#include "setup.h"
 
 #define SECTOR 2048ull
 enum { ASK, BUSY, FAILED, READY, GONE };
@@ -24,7 +25,8 @@ static char s_src[1100], s_err[300], s_dest[1100], s_stage[1100];
 static SDL_IOStream *s_img;
 static unsigned long long s_base;
 static unsigned char s_have[MANIFEST_COUNT];
-static int s_only_xbe, s_bad;
+static int s_only_xbe, s_bad, s_just_check;
+static unsigned long long find_in(const char *dir, char *out, size_t n);
 static pthread_mutex_t s_mx = PTHREAD_MUTEX_INITIALIZER;
 static char s_pick[1100];
 extern HWND xbox_fb_window(void);
@@ -89,10 +91,9 @@ out:
 static int find(const char *rel) { int i; for (i = 0; i < MANIFEST_COUNT; i++) if (!_stricmp(MANIFEST[i].path, rel)) return i; return -1; }
 static int img_read(unsigned long long off, void *b, size_t n) { return SDL_SeekIO(s_img, (Sint64)off, SDL_IO_SEEK_SET) >= 0 && SDL_ReadIO(s_img, b, n) == n; }
 
-static int write_file(int i, unsigned long long at, Sha *sha)
+static int write_file(int i, unsigned long long at, unsigned long long left, Sha *sha)
 {
     static unsigned char buf[1 << 20];
-    unsigned long long left = MANIFEST[i].size;
     char p[1400], *q;
     FILE *f;
     snprintf(p, sizeof p, "%s/%s", s_stage, MANIFEST[i].path);
@@ -101,6 +102,9 @@ static int write_file(int i, unsigned long long at, Sha *sha)
     while (left) {
         size_t n = left < sizeof buf ? (size_t)left : sizeof buf;
         if (!img_read(at, buf, n)) { fclose(f); return 5; }
+#ifndef __ANDROID__
+        if (setup_stopped()) { fclose(f); return 8; }
+#endif
         if (fwrite(buf, 1, n, f) != n) { fclose(f); return 6; }
         if (sha) sha_add(sha, buf, n);
         left -= n; at += n;
@@ -136,7 +140,7 @@ static void walk(unsigned long long sector, unsigned size, const char *prefix, i
                 char hex[65], ok[65];
                 int k;
                 if (sz != MANIFEST[i].size) s_bad = s_only_xbe ? 4 : 5;
-                else s_bad = write_file(i, s_base + (unsigned long long)sec * SECTOR, s_only_xbe ? &sha : NULL);
+                else s_bad = write_file(i, s_base + (unsigned long long)sec * SECTOR, sz, s_only_xbe ? &sha : NULL);
                 if (!s_bad && s_only_xbe) {
                     sha_hex(&sha, hex);
                     for (k = 0; k < 32; k++) sprintf(ok + k * 2, "%02x", XBE_SHA256[k]);
@@ -172,20 +176,28 @@ static int import_folder(const char *src)
         FindClose(h);
     }
     if (!found) return 4;
-    for (k = 0; k < 2; k++) for (i = 0; i < MANIFEST_COUNT; i++) {      /* the version first */
+    for (k = 0; k < (s_just_check ? 1 : 2); k++) for (i = 0; i < MANIFEST_COUNT; i++) {      /* the version first */
         Sha sha = SHA_START;
         char hex[65], ok[65];
         int r, n;
+        Sint64 size;
         if (!k == !!_stricmp(MANIFEST[i].path, "default.xbe")) continue;
         snprintf(p, sizeof p, "%s/%s", root, MANIFEST[i].path);
         if (!(s_img = SDL_IOFromFile(port_path(p, b, sizeof b), "rb"))) { fprintf(stderr, "[SETUP] missing %s\n", MANIFEST[i].path); return 5; }
-        r = SDL_GetIOSize(s_img) == (Sint64)MANIFEST[i].size ? write_file(i, 0, k ? NULL : &sha) : k ? 5 : 4;
+        size = SDL_GetIOSize(s_img);            /* default.xbe: whatever it is, its sum decides */
+        r = size == (Sint64)MANIFEST[i].size || (!k && size > 0 && size < (64 << 20)) ? write_file(i, 0, (unsigned long long)size, k ? NULL : &sha) : k ? 5 : 4;
         SDL_CloseIO(s_img);
         if (r) return r;
         if (k) continue;
         sha_hex(&sha, hex);
         for (n = 0; n < 32; n++) sprintf(ok + n * 2, "%02x", XBE_SHA256[n]);
-        if (strcmp(hex, ok)) return 4;
+        if (strcmp(hex, ok)) {                  /* the title update's own, in a folder set up before */
+            size_t pn = 0; unsigned char *pt = patch_load(&pn);
+            r = !pt || pn < 88 || memcmp(pt, "CSTU", 4);
+            for (n = 0; !r && n < 32; n++) sprintf(ok + n * 2, "%02x", pt[52 + n]);
+            SDL_free(pt);
+            if (r || strcmp(hex, ok)) return 4;
+        }
     }
     return 0;
 }
@@ -215,12 +227,13 @@ static int import(const char *src)
         if (!s_bad && !s_have[find("default.xbe")]) s_bad = 4;
         s_only_xbe = 0;
         s_have[find("default.xbe")] = 0;
-        if (!s_bad) walk(sec, sz, "", 0);
-        for (i = 0; !s_bad && i < MANIFEST_COUNT; i++) if (!s_have[i]) { fprintf(stderr, "[SETUP] missing %s\n", MANIFEST[i].path); s_bad = 5; }
+        if (!s_bad && !s_just_check) walk(sec, sz, "", 0);
+        for (i = 0; !s_bad && !s_just_check && i < MANIFEST_COUNT; i++) if (!s_have[i]) { fprintf(stderr, "[SETUP] missing %s\n", MANIFEST[i].path); s_bad = 5; }
         r = s_bad;
     }
     SDL_CloseIO(s_img);
 copied:
+    if (s_just_check) return r;
     for (i = 0; !r && i < (int)(sizeof MANIFEST_EMPTY_DIRS / sizeof *MANIFEST_EMPTY_DIRS); i++) {     /* folders the game looks in */
         char p[1400], *q;
         snprintf(p, sizeof p, "%s/%s/", s_stage, MANIFEST_EMPTY_DIRS[i]);
@@ -240,7 +253,45 @@ copied:
 
 static const char *const WHY[] = { "", "", "The disc image could not be opened.", "This is not an Xbox disc image.",
     "This is not the supported version of Counter-Strike (Xbox, USA).", "The disc image is damaged or incomplete.",
-    "The game files could not be written. Is the drive full?", "The title update could not be applied." };
+    "The game files could not be written. Is the drive full?", "The title update could not be applied.", "Stopped." };
+/* ---- for Setup (setup.c) ---- */
+const char *port_import_why(int r) { return r > 0 && r < 9 ? WHY[r] : ""; }
+double port_import_done(void) { return (double)s_done / (double)MANIFEST_BYTES; }
+int port_import(const char *src, const char *dest)
+{
+    if (dest != s_dest) snprintf(s_dest, sizeof s_dest, "%s", dest);
+    return import(src);
+}
+unsigned long long port_find_disc(const char *dir, char *out, size_t n) { return find_in(dir, out, n); }
+/* Is it the game this build was made from? default.xbe alone is read, into the temporary folder. */
+int port_import_check(const char *src)
+{
+    char t[] = "/tmp/cs-setup-XXXXXX";
+    int r;
+    if (!mkdtemp(t)) return 6;
+    s_just_check = 1;
+    snprintf(s_dest, sizeof s_dest, "%s/check", t);
+    r = import(src);
+    s_just_check = 0;
+    port_rmtree(t);
+    return r;
+}
+int port_import_complete(const char *dest)
+{
+    char p[1400], keep[1100];
+    int i, r = 1;
+    snprintf(keep, sizeof keep, "%s", s_dest);
+    if (dest != s_dest) snprintf(s_dest, sizeof s_dest, "%s", dest);
+    for (i = 0; r && i < MANIFEST_COUNT; i++) {
+        SDL_PathInfo a;
+        snprintf(p, sizeof p, "%s/%s", s_dest, MANIFEST[i].path);
+        if (!SDL_GetPathInfo(p, &a) || a.type != SDL_PATHTYPE_FILE || (a.size != MANIFEST[i].size && _stricmp(MANIFEST[i].path, "default.xbe"))) r = 0;
+    }
+    if (r) r = !title_update(s_dest);       /* its sums say whether default.xbe is the disc's or the update's */
+    snprintf(s_dest, sizeof s_dest, "%s", keep);
+    return r;
+}
+
 static void *copy_thread(void *u)
 {
     int r = import(s_src);
@@ -254,17 +305,6 @@ static void *copy_thread(void *u)
 #ifndef __ANDROID__
 /* --prepare [--game=<disc image or folder>] --out=<folder>: RecompLauncher's setup step, as cs_import.exe on Windows. It
  * runs again for every release: complete files stay, and --game= is left out when the player no longer has the copy. */
-static int complete(void)
-{
-    char p[1400];
-    int i;
-    for (i = 0; i < MANIFEST_COUNT; i++) {
-        SDL_PathInfo a;
-        snprintf(p, sizeof p, "%s/%s", s_dest, MANIFEST[i].path);
-        if (!SDL_GetPathInfo(p, &a) || a.type != SDL_PATHTYPE_FILE || (a.size != MANIFEST[i].size && _stricmp(MANIFEST[i].path, "default.xbe"))) return 0;
-    }
-    return !title_update(s_dest);           /* its sums say whether default.xbe is the disc's or the update's */
-}
 static volatile int s_result = -1;
 static void *prepare_thread(void *u) { (void)u; s_result = import(s_src); return NULL; }
 int port_prepare(int argc, char **argv)
@@ -281,7 +321,7 @@ int port_prepare(int argc, char **argv)
     if (!out || !*out) { puts("--out=<folder> is missing."); return 6; }
     snprintf(s_dest, sizeof s_dest, "%s", out);
     while (strlen(s_dest) > 1 && s_dest[strlen(s_dest) - 1] == '/') s_dest[strlen(s_dest) - 1] = 0;
-    if (complete()) { puts("progress 1 Already set up"); return 0; }
+    if (port_import_complete(s_dest)) { puts("progress 1 Already set up"); return 0; }
     if (!src || !*src) { puts("The game files are not complete. Choose your disc image or folder again."); return 2; }
     snprintf(parent, sizeof parent, "%s", s_dest);
     if ((s = strrchr(parent, '/')) != NULL && s > parent) { *s = 0; SDL_CreateDirectory(parent); }

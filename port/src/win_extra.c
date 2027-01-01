@@ -273,7 +273,7 @@ DWORD GetModuleFileNameA(HMODULE m, LPSTR out, DWORD n)
         if (ai && *ai) snprintf(b, sizeof b, "%s", ai); else b[k > 0 ? k : 0] = 0;
         if ((s = strrchr(b, '/')) != NULL) *s = 0;
         if (!b[0]) strcpy(b, ".");
-        if (access(b, W_OK)) {                           /* installed where it cannot write: the player's own folder */
+        if (access(b, W_OK) || (getenv("APPDIR") && !(ai && *ai))) {      /* it cannot write there, or an unpacked AppImage: the player's own folder */
             const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
             char d[1024];
             if (x && *x) snprintf(d, sizeof d, "%s", x); else snprintf(d, sizeof d, "%s/.local/share", h ? h : "");

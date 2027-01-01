@@ -153,21 +153,33 @@ int cs_mouse_menu_clicks(void)
     return r;
 }
 
+/* Turns asked for by a gyro or a finger (cs_pad.c), in 1/65536 degrees. */
+static volatile LONG s_turn_x, s_turn_y;
+int cs_mouse_exact(void) { return g_cs_settings.mouse_aim && !cs_launch_xbox_live_match(); }
+void cs_mouse_turn(float right, float down)
+{
+    InterlockedExchangeAdd(&s_turn_x, (LONG)(right * 65536.0f));
+    InterlockedExchangeAdd(&s_turn_y, (LONG)(down * 65536.0f));
+}
+
 void cs_mouse_look(void)
 {
-    long dx, dy;
+    long dx = 0, dy = 0;
+    float tx, ty;
     uint32_t eax = g_eax, ecx = g_ecx, edx = g_edx, ebx = g_ebx, esi = g_esi, edi = g_edi;
     uint32_t ebp = g_ebp, esp = g_esp, efl = g_eflags, buf;
     float scale, pitch, yaw, dp, dyaw, lp;
     InterlockedExchange(&s_play_tick, (LONG)GetTickCount());
-    if (!mkb_take_mouse(&dx, &dy) || cs_overlay_active())
+    tx = (float)InterlockedExchange(&s_turn_x, 0) / 65536.0f;
+    ty = (float)InterlockedExchange(&s_turn_y, 0) / 65536.0f;
+    if ((!mkb_take_mouse(&dx, &dy) && tx == 0 && ty == 0) || cs_overlay_active() || !cs_mouse_exact())
         return;
     scale = DEG_PER_COUNT * (float)g_cs_settings.mouse_sens / 100.0f;
     buf = (esp - 0x80u) & ~15u;                /* below anything live on the guest stack */
     g_esp = buf;
     engine_angles(ENG_GET_VIEWANGLES, buf);
-    dp = (float)dy * scale * (g_cs_settings.mouse_invert ? -1.0f : 1.0f);
-    dyaw = -(float)dx * scale;
+    dp = (float)dy * scale * (g_cs_settings.mouse_invert ? -1.0f : 1.0f) + ty;
+    dyaw = -(float)dx * scale - tx;
     pitch = getf(buf) + dp;
     yaw = getf(buf + 4) + dyaw;
     if (pitch > 89.0f) pitch = 89.0f;

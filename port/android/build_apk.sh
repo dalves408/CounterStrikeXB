@@ -42,6 +42,6 @@ if [ -z "$KEYSTORE" ]; then
         -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Counter-Strike XB debug" > /dev/null 2>&1
 fi
 export KEYSTORE_PASS      # read by name, so it is in no command line
-"$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass env:KEYSTORE_PASS --ks-key-alias "$KEY_ALIAS" --out "$OUT/CounterStrikeXB-$VER.apk" "$OUT/aligned.apk"
+"$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass env:KEYSTORE_PASS --ks-key-alias "$KEY_ALIAS" --out "$OUT/CounterStrikeXB-$VER-android-arm64.apk" "$OUT/aligned.apk"
 rm -rf "$OUT/stage" "$OUT/classes" "$OUT/gen" "$OUT/unsigned.apk" "$OUT/aligned.apk" "$OUT/res.zip"
-ls -la "$OUT/CounterStrikeXB-$VER.apk"
+ls -la "$OUT/CounterStrikeXB-$VER-android-arm64.apk"

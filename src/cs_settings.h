@@ -2,7 +2,7 @@
  * cs_settings.h -- the player's settings, shared by the game (F1 menu) and
  * config.exe.
  *
- * %LOCALAPPDATA%\CounterStrikeXB\settings.ini, [display]:
+ * settings.ini in the player's folder (cs_data_dir), [display]:
  *   resolution_scale  1, 2, 3, 4, 4.5, 5   internal resolution, times the Xbox's 640x480
  *                               (default 1). Named by the screen each fits best: 480p,
  *                               1080p, 1440p, then 4K (4.5x is exactly its 2160 lines).
@@ -62,26 +62,24 @@ typedef struct {
     int other_pads;   /* 1 auto, 2 all ([input] other_controllers) */
     int renderer;     /* CS_RENDER_... ([display] renderer) */
     int voice;        /* the microphone: 0 off, 1 always on, 2 push to talk ([input] voice_chat) */
+    int show_fps;
+    int volume, mic_volume, mic_auto, mic_noise;                    /* percent; percent, 0/1, 0-3 */
+    int crouch_toggle, vibration;                                   /* 0/1 */
+    int gyro, gyro_sens, gyro_inv_x, gyro_inv_y;
+    int pad[12];      /* cs_pad.c: the pad button (0 A .. 11 START) each action has */
+    int touch, touch_size, touch_opacity, touch_look, touch_tap, touch_duck, touch_stick;     /* port/src/touch.c */
 } CsSettings;
+#define CS_PAD_ACTIONS 12
 
-/* The choices each option offers, in menu order, and their names. */
+/* The choices some options offer (cs_options.json has every option, with its choices, help and place in the file). */
 #define CS_SET_SCALES 6                               /* 1x (default), 2x, 3x, 4x, 4.5x, 5x */
 #define CS_SET_RATES 3
 #define CS_SET_MSAAS 4
 #define CS_SET_ANISOS 5
-#define CS_SET_SENSES 6
 extern const int CS_SET_RATE_HZ[CS_SET_RATES];        /* 30, 60, 72 */
 extern const int CS_SET_MSAA_N[CS_SET_MSAAS];         /* 1, 2, 4, 8 */
 extern const int CS_SET_ANISO_N[CS_SET_ANISOS];       /* 1, 2, 4, 8, 16 */
 extern const int CS_SET_SCALE_X2[CS_SET_SCALES];      /* 2, 4, 6, 8, 9, 10 */
-extern const int CS_SET_SENS_PCT[CS_SET_SENSES];      /* 50, 75, 100, 150, 200, 300 */
-extern const char *const CS_SET_SENS_TEXT[CS_SET_SENSES];
-extern const char *const CS_SET_VOICE_TEXT[3];
-extern const char *const CS_SET_RENDER_TEXT[CS_RENDERERS];
-extern const char *const CS_SET_SCALE_TEXT[CS_SET_SCALES];
-extern const char *const CS_SET_RATE_TEXT[CS_SET_RATES];
-extern const char *const CS_SET_MSAA_TEXT[CS_SET_MSAAS];
-extern const char *const CS_SET_ANISO_TEXT[CS_SET_ANISOS];
 
 void cs_settings_defaults(CsSettings *s);
 /* Read settings.ini (missing keys keep their defaults, odd values snap to the
@@ -93,7 +91,10 @@ int cs_settings_save(const CsSettings *s);
  * RecompLauncher while the game runs): loads it into *out and returns 1. */
 int cs_settings_changed_on_disk(CsSettings *out);
 void cs_settings_mark_seen(void);
-/* %LOCALAPPDATA%\CounterStrikeXB\<name>; makes the folder when `make_dir`. */
+/* The folder everything the player keeps is in: %LOCALAPPDATA%\CounterStrikeXB, or RecompLauncher's, or "data" beside
+ * the program with a portable.txt there. */
+int cs_data_dir(char *out, unsigned n);
+/* <that folder>\<name>; makes the folder when `make_dir`. */
 int cs_settings_path(const char *name, char *out, unsigned n, int make_dir);
 /* The index of `v` in a choice list, or of the nearest. */
 int cs_settings_index(const int *list, int n, int v);

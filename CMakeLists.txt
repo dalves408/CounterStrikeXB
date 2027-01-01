@@ -91,6 +91,10 @@ set(GAME_SOURCES
     src/cs_launch.c
     src/cs_settings.c
     src/cs_overlay.c
+    src/cs_page.c
+    src/cs_options.c
+    src/cs_pad.c
+    src/cs_gyro.c
     src/cs_ui.c
     src/cs_keys.c
     src/cs_diag.c
@@ -196,6 +200,8 @@ add_executable(config WIN32
     src/cs_settings.c
     src/cs_keys.c
     src/cs_ui.c
+    src/cs_page.c
+    src/cs_options.c
     ${XBOXRECOMP_DIR}/src/input/input_map.c
     ${XBOXRECOMP_DIR}/src/input/keyboard.c
 )
@@ -215,6 +221,7 @@ add_executable(insignia_setup WIN32
     resources/insignia.rc
     src/cs_settings.c
     src/cs_ui.c
+    src/cs_options.c
 )
 target_include_directories(insignia_setup PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(insignia_setup PRIVATE comctl32 comdlg32 shell32 user32 advapi32 gdi32)

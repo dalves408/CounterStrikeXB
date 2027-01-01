@@ -191,6 +191,19 @@ BOOL UpdateLayeredWindow(HWND h, HDC s, POINT *pos, SIZE *sz, HDC src, POINT *sp
 UINT_PTR SetTimer(HWND h, UINT_PTR id, UINT ms, TIMERPROC cb);
 BOOL KillTimer(HWND h, UINT_PTR id);
 HWND SetFocus(HWND h);
+HWND SetCapture(HWND h);
+HWND GetCapture(void);
+BOOL ReleaseCapture(void);
+#define MB_OK 0u
+#define MB_YESNOCANCEL 3u
+#define MB_ICONERROR 0x10u
+#define MB_ICONQUESTION 0x20u
+#define IDOK 1
+#define IDCANCEL 2
+#define IDYES 6
+#define IDNO 7
+int  port_message_box(HWND h, LPCSTR text, LPCSTR title, UINT f);
+#define MessageBoxA port_message_box          /* the toolkit has one that only logs */
 HWND GetFocus(void);
 HWND GetForegroundWindow(void);
 BOOL TrackMouseEvent(TRACKMOUSEEVENT *t);
