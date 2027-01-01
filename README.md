@@ -133,7 +133,9 @@ mouse aim is on the pointer stays hidden in the middle of the picture; F9 frees 
 **Picture shape** (F1 or `config.exe`) is the Xbox's 4:3, the shape of the screen the game is on (up to 21:9), or a set
 one: 3:2, 16:10, 5:3, 16:9, 2:1 or 21:9. Wider than 4:3 is true widescreen: it shows more of the world at the sides,
 keeping the vertical view. The HUD keeps its shape (the radar at the left edge, the
-bottom row with its 4:3 spacing), and the menus stay 4:3 in the middle. The window opens in that shape too.
+bottom row with its 4:3 spacing). The title, the menus and the loading screens keep their shape too and carry on to the
+screen's edges, made from the game's own pictures (`src/cs_wide_art.c`); only the movies (intro, credits) stay 4:3. The
+window opens in that shape too.
 
 **Borders** fill what would be black beside the game, or above and below it. Eight come with the game. For your own, put a
 PNG or JPG picture in the `borders` folder beside `settings.ini` (**Add your own borders** in F1, Display opens it; on

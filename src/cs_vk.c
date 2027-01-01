@@ -30,6 +30,7 @@
 #include "cs_overlay.h"
 #include "cs_borders.h"
 #include "cs_launch.h"
+#define CS_WIDE_ART
 #include "cs_wide.h"
 #ifdef _WIN32
 #include "vk/volk_win.h"
@@ -59,6 +60,7 @@ typedef struct {
     uint32_t va, w, h, used;
     int unresolved, wide;
     uint32_t scene;                              /* widescreen: as frame3d, and for a copy of such a picture */
+    uint32_t art, plain;                             /* ... of the last menu picture with sides of its own (cs_wide_art.c), with black sides */
     uint32_t frame3d, framemenu;                /* widescreen: s_frame + 1 of the last 3D draw, of the last 4:3 menu picture */
     uint32_t tw, th;
     VkrImage *tex, *ms;                         /* what is sampled and shown; the samples, with MSAA */
@@ -706,16 +708,32 @@ static int bind_state(VkrDraw *d, const Nv2aSurface *s, const Nv2aBatch *b, Rt *
 }
 
 /* ---- widescreen: where 2D goes on a wider screen (the comments are in cs_d3d11.c) ---- */
-static void wide_bars(Rt *rt)
+static void wide_bars(Rt *rt, int over)        /* over: pixels of the picture's own edge as well */
 {
     static const float black[4] = { 0, 0, 0, 1 };
-    int32_t bar = (int32_t)((rt->tw - scaled(rt->w)) / 2);
+    int32_t bar = (int32_t)((rt->tw - scaled(rt->w)) / 2) + over;
     VkRect2D r = { { 0, 0 }, { 0, 0 } };
-    if (bar <= 0) return;
+    if (bar <= over) return;
     r.extent.width = (uint32_t)bar; r.extent.height = rt->th;
     vkr_clear_targets(1, black, 0, 0, 0, &r);
     r.offset.x = (int32_t)rt->tw - bar;
     vkr_clear_targets(1, black, 0, 0, 0, &r);
+}
+static const Nv2aTexture *batch_tex(const Nv2aBatch *b) { return b->stages && (b->stage_valid & 1u) ? &b->stages[0] : b->texture; }
+static int s_sides;             /* drawing them: already in place */
+static uint32_t s_2d_color;     /* the first corner's colour of the 2D program draw looked at last */
+static uint32_t color8(float v) { return (uint32_t)((v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v) * 255.0f + 0.5f); }
+static void vk_draw(const Nv2aSurface *s, const Nv2aBatch *b);
+/* A menu picture's sides: carried on from the picture itself, or black (the border goes there). */
+static void wide_sides(Rt *rt, const Nv2aSurface *s, const Nv2aBatch *pic, uint32_t diffuse)
+{
+    const Nv2aTexture *t = batch_tex(pic);
+    const Nv2aBatch *b = cs_wide_art(pic, t, (const uint8_t *)xbox_GetMemoryOffset() + t->offset, diffuse, s_wide_k, rt->w, rt->h);
+    if (!b && rt->art == s_frame + 1 && t->height * 4 < t->width) return;       /* the line of button help, over such a picture */
+    wide_bars(rt, 0);
+    if (!b) { rt->plain = s_frame + 1; return; }
+    rt->art = s_frame + 1;
+    s_sides = 1; vk_draw(s, b); s_sides = 0;
 }
 static void wide_place(Rt *rt, float lo, float hi, float top, const Nv2aTexture *t, float *xs, float *xo, int *bars)
 {
@@ -724,7 +742,7 @@ static void wide_place(Rt *rt, float lo, float hi, float top, const Nv2aTexture 
     if (lo <= 8.0f && hi >= 632.0f) {
         int k;
         if (!t || rt->frame3d == s_frame + 1) return;
-        for (k = 0; k < MAX_RT; k++) if (s_rt[k].tex && s_rt[k].wide && s_rt[k].va == PHYS(t->offset)) { if (s_rt[k].scene > rt->scene) rt->scene = s_rt[k].scene; return; }
+        for (k = 0; k < MAX_RT; k++) if (s_rt[k].tex && s_rt[k].wide && s_rt[k].va == PHYS(t->offset)) { if (s_rt[k].scene > rt->scene) rt->scene = s_rt[k].scene; rt->plain = s_rt[k].plain; return; }
         *bars = 1;
         rt->framemenu = s_frame + 1;
         off = (W - 640.0f) * 0.5f;
@@ -736,13 +754,12 @@ static void wide_place(Rt *rt, float lo, float hi, float top, const Nv2aTexture 
     *xs = 1.0f / s_wide_k;
     *xo = off / s_wide_k;
 }
-static const Nv2aTexture *batch_tex(const Nv2aBatch *b) { return b->stages && (b->stage_valid & 1u) ? &b->stages[0] : b->texture; }
 static void wide_2d(Rt *rt, const Nv2aBatch *b, float *xs, float *xo, float *ys, float *yo, int *bars)
 {
     float lo = 1e30f, hi = -1e30f, top = 1e30f, low = -1e30f, px, k, o;
     uint32_t i;
     *xs = *ys = 1.0f; *xo = *yo = 0.0f; *bars = 0;
-    if (!b->count) return;
+    if (!b->count || s_sides) return;
     for (i = 0; i < b->count; i++)
         if (!isinf(b->vertices[i].rhw) && fabsf(b->vertices[i].rhw - 1.0f) > 1e-5f) { rt->frame3d = rt->scene = s_frame + 1; return; }
     px = (float)rt->w / 640.0f;
@@ -776,6 +793,7 @@ static int program_2d(const Nv2aProgramDraw *p, float *lo, float *hi, float *top
         for (k = 0; k < 16; k++) if ((p->input_mask >> k) & 1u) memcpy(in[k], p->inputs[v * nin + i++], 16);
         if (!nv2a_vsh_run((const float (*)[4])in, &o)) return 0;
         if (o.pos[3] != 0.0f && fabsf(o.pos[3] - 1.0f) > 1e-5f) return 0;
+        if (!v) s_2d_color = color8(o.d0[3]) << 24 | color8(o.d0[0]) << 16 | color8(o.d0[1]) << 8 | color8(o.d0[2]);
         if (o.pos[0] < *lo) *lo = o.pos[0];
         if (o.pos[0] > *hi) *hi = o.pos[0];
         if (o.pos[1] < *top) *top = o.pos[1];
@@ -866,9 +884,9 @@ static void vk_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         attr(&d, "ATTR7", VK_FORMAT_R32_SFLOAT, 108);
     } else attr(&d, "ATTR2", VK_FORMAT_R32G32_SFLOAT, 20);
     vkr_draw(&d, kept, 0);
-    if (bars) wide_bars(rt);
     rt->unresolved = rt->give = 1;
     st_draws++; st_tris += kept / 3;
+    if (bars) wide_sides(rt, s, b, b->vertices[0].diffuse);
 }
 
 static int vk_draw_program(const Nv2aSurface *s, const Nv2aBatch *b, const Nv2aProgramDraw *p)
@@ -931,10 +949,10 @@ static int vk_draw_program(const Nv2aSurface *s, const Nv2aBatch *b, const Nv2aP
     if (s_cull_on && r->cull_enable) d.key.cull = r->cull_face == 0x404 ? VK_CULL_MODE_FRONT_BIT : r->cull_face == 0x405 ? VK_CULL_MODE_BACK_BIT : 0;
     d.key.front_ccw = r->front_face == 0x901;
     vkr_draw_indexed(&d, p->index_count, 0, 0);
-    if (bars) wide_bars(rt);
     rt->unresolved = rt->give = 1;
     if (r->depth_test_enable) s_play_n++;
     st_draws++; st_gv++; st_tris += p->index_count / 3;
+    if (bars) wide_sides(rt, s, b, s_2d_color);
     return 1;
 }
 
@@ -1078,8 +1096,8 @@ static VkrImage *gamma_lut(void)
     return im;
 }
 
-/* Where the picture goes in a window of W x H; with Stretch, all of it. Then the part that is the game: a menu is 4:3 in
- * the middle of a wide picture, and the border (cs_borders.h) covers the rest. */
+/* Where the picture goes in a window of W x H; with Stretch, all of it. Then the part that is the game: a movie is 4:3 in
+ * the middle of a wide picture, like a menu picture cs_wide_art.c does not know, and the border (cs_borders.h) covers the rest. */
 static void picture_rect(const Rt *rt, float W, float H, float *x, float *y, float *w, float *h)
 {
     float fw = rt ? (float)rt->tw : 480.0f * cs_wide_aspect(), fh = rt ? (float)rt->th : 480.0f;
@@ -1088,11 +1106,11 @@ static void picture_rect(const Rt *rt, float W, float H, float *x, float *y, flo
     else if (W * fh > H * fw) { *h = H; *w = floorf(H * fw / fh + 0.5f); *x = floorf((W - *w) * 0.5f); *y = 0; }
     else { *w = W; *h = floorf(W * fh / fw + 0.5f); *x = 0; *y = floorf((H - *h) * 0.5f); }
 }
-static int border(const Rt *rt, float W, float H, CsBorderPiece *p, unsigned *version)
+static int border(const Rt *rt, int movie, float W, float H, CsBorderPiece *p, unsigned *version)
 {
     float x, y, w, h;
     picture_rect(rt, W, H, &x, &y, &w, &h);
-    if ((!rt || (rt->wide && (!rt->scene || rt->scene + 2 < s_frame))) && s_wide_k > 1.0f && !g_cs_settings.stretch) {      /* nothing 3D: a menu, a movie */
+    if ((movie ? !rt || rt->wide : rt && rt->wide && rt->plain && rt->plain + 2 >= s_frame) && s_wide_k > 1.0f && !g_cs_settings.stretch) {
         w = floorf(w / s_wide_k + 0.5f);
         x = floorf((W - w) * 0.5f);
     }
@@ -1127,13 +1145,14 @@ static void present_frame(uint32_t fb_va)
             if (ov_im) vkr_image_upload(ov_im, 0, 0, 0, 0, 640, 480, ov, 640 * 4); else movie = 0;
         }
     }
+    if (rt && rt->wide && movie) { targets(rt, NULL); wide_bars(rt, 2); rt->unresolved = 1; }     /* the credits play over a menu */
     if (rt) { rt_resolve(rt); give_back(); lut = gamma_lut(); }
     /* and the menus: before vkp_begin, which sends the frame to the card */
     n = vkr_host_layers(l, LAYERS);
     for (i = 0; i < n; i++) lim[i] = layer_image(&l[i]);
     vkr_host_layers_done();
     if (!win_w) vkr_window_size(&win_w, &win_h);
-    if (fb_va != ~0u) pieces = border(rt, (float)win_w, (float)win_h, piece, &pver);
+    if (fb_va != ~0u) pieces = border(rt, movie, (float)win_w, (float)win_h, piece, &pver);
     for (i = 0; i < pieces; i++) {
         VkrLayer b = { 0 };
         b.id = 0xB0DE0000u + (uint32_t)i; b.version = pver; b.w = (uint32_t)piece[i].w; b.h = (uint32_t)piece[i].h; b.px = piece[i].px;

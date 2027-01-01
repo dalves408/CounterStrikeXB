@@ -76,13 +76,13 @@ static void draw_preview(CsPage *p, HDC dc, const CsUiFonts *f, int x, int y, in
     RECT r;
     const uint32_t *px;
     float game = cs_settings_wide_aspect(&s, NULL), scr;
-    int w, h, gw, gh, room = y + csui_px(f, 500) - below, side = x + csui_px(f, 40) - csui_px(f, 24), menus = 0;
+    int w, h, gw, gh, room = y + csui_px(f, 500) - below, side = x + csui_px(f, 40) - csui_px(f, 24), movies = 0;
     s.widescreen = 1;
     scr = cs_settings_wide_aspect(&s, NULL);
     if (scr <= 0.0f) scr = 4.0f / 3.0f;
     if (game <= 0.0f) game = 4.0f / 3.0f;
     h = room < csui_px(f, 130) ? csui_px(f, 130) : room > csui_px(f, 206) ? csui_px(f, 206) : room;
-    if (game > scr * 0.99f && game < scr * 1.01f && scr > 1.4f && cs_option_is(p->row[p->sel], "border")) { game = 4.0f / 3.0f; menus = 1; }   /* the match fills the screen: the 4:3 menus have it */
+    if (game > scr * 0.99f && game < scr * 1.01f && scr > 1.4f && cs_option_is(p->row[p->sel], "border")) { game = 4.0f / 3.0f; movies = 1; }   /* the game fills the screen: the intro movies have it */
     if (room >= csui_px(f, 130)) side = 0; else if (side < csui_px(f, 150)) return;      /* a page with more rows: beside it, where the screen is wide */
     w = (int)(h * scr + 0.5f);
     if (side && w > side) { w = side; h = (int)(w / scr + 0.5f); }
@@ -99,7 +99,7 @@ static void draw_preview(CsPage *p, HDC dc, const CsUiFonts *f, int x, int y, in
     bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
     {   RECT e = r; InflateRect(&e, csui_px(f, 2), csui_px(f, 2)); csui_slant(dc, &e, 0, CSUI_EDGE, CSUI_EDGE); }
     StretchDIBits(dc, r.left, r.top, w, h, 0, 0, w, h, px, &bi, DIB_RGB_COLORS, SRCCOPY);
-    csui_text(dc, f->body, RGB(255, 255, 255), &r, p->set->stretch ? "stretched" : menus ? "4:3 menus" : cs_settings_aspect_name(game), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    csui_text(dc, f->body, RGB(255, 255, 255), &r, p->set->stretch ? "stretched" : movies ? "4:3 movies" : cs_settings_aspect_name(game), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
 static void draw_keys(CsPage *p, HDC dc, const CsUiFonts *f, int x, int y)

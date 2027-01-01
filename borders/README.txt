@@ -1,7 +1,8 @@
 COUNTER-STRIKE XB: YOUR OWN BORDERS
 
 A border is a picture that fills the black bars around the game. The bars are there when the game's shape is not your
-screen's: 4:3 on a wide screen, 21:9 on a 16:9 one, or the menus, which are always 4:3.
+screen's: 4:3 on a wide screen, 21:9 on a 16:9 one, or the intro movies, which are
+always 4:3.
 
 Nothing in this folder is needed by the game. You cannot break anything here.
 

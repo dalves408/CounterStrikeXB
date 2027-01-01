@@ -105,6 +105,7 @@ set(GAME_SOURCES
     src/cs_mouse.c
     src/cs_bot.c
     src/cs_wide.c
+    src/cs_wide_art.c
     src/cs_voice.c
     installer/tu_apply.c
     resources/cs.rc

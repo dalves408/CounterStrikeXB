@@ -66,6 +66,7 @@
 #include "cs_overlay.h"
 #include "cs_borders.h"
 #include "cs_launch.h"
+#define CS_WIDE_ART
 #include "cs_wide.h"
 #include "video/video_player.h"
 #include "nv2a_backend.h"
@@ -103,6 +104,7 @@ typedef struct {
     int wide;                      /* widescreen: made s_wide_k times wider than 4:3 (cs_wide.c) */
     uint32_t frame3d;              /* widescreen: s_frame + 1 of the last 3D draw into it */
     uint32_t scene;                 /* widescreen: as frame3d, and for a copy of such a picture */
+    uint32_t art, plain;            /* ... of the last menu picture with sides of its own (cs_wide_art.c), with black sides */
     uint32_t framemenu;            /* widescreen: s_frame + 1 of the last 4:3 menu picture drawn into it */
     UINT tw, th;                   /* the texture's own size */
     ID3D11Texture2D *tex, *stage, *ms;
@@ -1358,21 +1360,42 @@ static void drawlog(uint32_t kind, const Nv2aSurface *s, const Nv2aBatch *b, uin
  * right edge, the rest to the middle. x' = x * xs + xo. */
 /* Widescreen: the bars beside a 4:3 menu picture, cleared to black (the
  * menus do not clear the screen themselves; old frames would show there). */
-static void wide_bars(Rt *rt)
+static void wide_bars(Rt *rt, int over)        /* over: pixels of the picture's own edge as well */
 {
     static ID3D11DeviceContext1 *c1;
     static int tried;
     const FLOAT black[4] = { 0, 0, 0, 1 };
     D3D11_RECT r[2];
-    LONG bar = (LONG)((rt->tw - scaled(rt->w)) / 2);
+    LONG bar = (LONG)((rt->tw - scaled(rt->w)) / 2) + over;
     if (!tried) {
         tried = 1;
         if (FAILED(ID3D11DeviceContext_QueryInterface(s_ctx, &IID_ID3D11DeviceContext1, (void **)&c1))) c1 = NULL;
     }
-    if (!c1 || bar <= 0) return;
+    if (!c1 || bar <= over) return;
     r[0].left = 0; r[0].top = 0; r[0].right = bar; r[0].bottom = (LONG)rt->th;
     r[1].left = (LONG)rt->tw - bar; r[1].top = 0; r[1].right = (LONG)rt->tw; r[1].bottom = (LONG)rt->th;
     ID3D11DeviceContext1_ClearView(c1, (ID3D11View *)rt->rtv, black, r, 2);
+}
+
+static const Nv2aTexture *batch_tex(const Nv2aBatch *b)
+{
+    return b->stages && (b->stage_valid & 1u) ? &b->stages[0] : b->texture;
+}
+static int s_sides;             /* drawing them: already in place */
+static uint32_t s_2d_color;     /* the first corner's colour of the 2D program draw looked at last */
+static uint32_t color8(float v) { return (uint32_t)((v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v) * 255.0f + 0.5f); }
+static void cs_draw(const Nv2aSurface *s, const Nv2aBatch *b);
+
+/* A menu picture's sides: carried on from the picture itself, or black (the border goes there). */
+static void wide_sides(Rt *rt, const Nv2aSurface *s, const Nv2aBatch *pic, uint32_t diffuse)
+{
+    const Nv2aTexture *t = batch_tex(pic);
+    const Nv2aBatch *b = cs_wide_art(pic, t, (const uint8_t *)xbox_GetMemoryOffset() + t->offset, diffuse, s_wide_k, rt->w, rt->h);
+    if (!b && rt->art == s_frame + 1 && t->height * 4 < t->width) return;       /* the line of button help, over such a picture */
+    wide_bars(rt, 0);
+    if (!b) { rt->plain = s_frame + 1; return; }
+    rt->art = s_frame + 1;
+    s_sides = 1; cs_draw(s, b); s_sides = 0;
 }
 
 /* Where a screen-space (2D) draw spanning title x lo..hi goes on a wide
@@ -1390,7 +1413,7 @@ static void wide_place(Rt *rt, float lo, float hi, float top, const Nv2aTexture 
         int k;
         if (!t || rt->frame3d == s_frame + 1) return;
         for (k = 0; k < MAX_RT; k++)
-            if (s_rt[k].tex && s_rt[k].wide && s_rt[k].va == PHYS(t->offset)) { if (s_rt[k].scene > rt->scene) rt->scene = s_rt[k].scene; return; }
+            if (s_rt[k].tex && s_rt[k].wide && s_rt[k].va == PHYS(t->offset)) { if (s_rt[k].scene > rt->scene) rt->scene = s_rt[k].scene; rt->plain = s_rt[k].plain; return; }
         *bars = 1;                                     /* after the draw: a big triangle overhangs */
         rt->framemenu = s_frame + 1;
         off = (W - 640.0f) * 0.5f;
@@ -1409,10 +1432,6 @@ static void wide_place(Rt *rt, float lo, float hi, float top, const Nv2aTexture 
     }
 }
 
-static const Nv2aTexture *batch_tex(const Nv2aBatch *b)
-{
-    return b->stages && (b->stage_valid & 1u) ? &b->stages[0] : b->texture;
-}
 
 /* The CPU path's batches: screen space when every vertex has w 1 (a w of 0
  * draws as 1, as in cs_vsh_hlsl.c); anything in perspective is 3D. */
@@ -1421,7 +1440,7 @@ static void wide_2d(Rt *rt, const Nv2aBatch *b, float *xs, float *xo, float *ys,
     float lo = 1e30f, hi = -1e30f, top = 1e30f, low = -1e30f, px, k, o;
     uint32_t i;
     *xs = *ys = 1.0f; *xo = *yo = 0.0f; *bars = 0;
-    if (!b->count) return;
+    if (!b->count || s_sides) return;
     for (i = 0; i < b->count; i++)
         if (!isinf(b->vertices[i].rhw) && fabsf(b->vertices[i].rhw - 1.0f) > 1e-5f) { rt->frame3d = rt->scene = s_frame + 1; return; }
     px = (float)rt->w / 640.0f;                        /* real pixels per title pixel (anti-aliasing) */
@@ -1714,7 +1733,7 @@ static void cs_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     rt->dirty = 1; rt->unresolved = 1;
     st_draws++; st_tris += kept / 3;
     s_fr_draws++; s_fr_tris += kept / 3;
-    if (wbars) wide_bars(rt);
+    if (wbars) wide_sides(rt, s, b, b->vertices[0].diffuse);
     drawlog(0, s, b, b->count, kept, 0);
     if (s_flash_dir && s_dln[s_dlc] < DL_MAX) {
         DrawRec *d = &s_dl[s_dlc][s_dln[s_dlc]++];
@@ -2246,6 +2265,7 @@ static int program_2d(const Nv2aProgramDraw *p, float aa_x, float *lo, float *hi
             if ((p->input_mask >> k) & 1u) memcpy(in[k], p->inputs[v * nin + idx++], 16);
         if (!nv2a_vsh_run((const float (*)[4])in, &o)) return 0;
         if (o.pos[3] != 0.0f && fabsf(o.pos[3] - 1.0f) > 1e-5f) return 0;
+        if (!v) s_2d_color = color8(o.d0[3]) << 24 | color8(o.d0[0]) << 16 | color8(o.d0[1]) << 8 | color8(o.d0[2]);
         if (o.pos[0] * aa_x < *lo) *lo = o.pos[0] * aa_x;
         if (o.pos[0] * aa_x > *hi) *hi = o.pos[0] * aa_x;
         if (o.pos[1] < *top) *top = o.pos[1];
@@ -2354,9 +2374,9 @@ static int cs_draw_program(const Nv2aSurface *s, const Nv2aBatch *b, const Nv2aP
     ID3D11DeviceContext_VSSetConstantBuffers(s_ctx, 2, 2, cbs);
     ID3D11DeviceContext_VSSetShaderResources(s_ctx, 0, 1, &s_gv_srv);
     ID3D11DeviceContext_DrawIndexed(s_ctx, p->index_count, s_gv_ib_off, 0);
-    if (wbars) wide_bars(rt);
     s_gv_in_off += rows;
     s_gv_ib_off += p->index_count;
+    if (wbars) wide_sides(rt, s, b, s_2d_color);
     rt->dirty = 1; rt->unresolved = 1;
     st_draws++; st_gv_draws++; st_tris += p->index_count / 3;
     s_fr_draws++; s_fr_tris += p->index_count / 3;
@@ -2622,7 +2642,7 @@ static void border_draw(const Rt *rt, D3D11_VIEWPORT vp)
     CsBorderPiece p[CS_BORDER_PIECES];
     unsigned ver;
     int i, n;
-    if ((!rt || (rt->wide && (!rt->scene || rt->scene + 2 < s_frame))) && s_wide_k > 1.0f && !g_cs_settings.stretch) {      /* nothing 3D: a menu, a movie */
+    if ((s_ov_valid ? !rt || rt->wide : rt && rt->wide && rt->plain && rt->plain + 2 >= s_frame) && s_wide_k > 1.0f && !g_cs_settings.stretch) {      /* a movie, a menu picture with black sides */
         vp.Width /= s_wide_k;
         vp.TopLeftX = ((float)s_bb_w - vp.Width) * 0.5f;
     }
@@ -2686,8 +2706,8 @@ static void present_frame(HWND h, uint32_t fb_va, int fresh)
         if (fw < fh * 1.3f) fh *= 0.5f; /* a match's first frame can show the scene at the Xbox's double height */
         vp.MinDepth = 0; vp.MaxDepth = 1;
         if (g_cs_settings.stretch) { vp.TopLeftX = vp.TopLeftY = 0; vp.Width = aw; vp.Height = ah; }
-        else if (aw * fh > ah * fw) { vp.Height = ah; vp.Width = ah * fw / fh; vp.TopLeftX = (aw - vp.Width) * 0.5f; vp.TopLeftY = 0; }
-        else { vp.Width = aw; vp.Height = aw * fh / fw; vp.TopLeftX = 0; vp.TopLeftY = (ah - vp.Height) * 0.5f; }
+        else if (aw * fh > ah * fw) { vp.Height = ah; vp.Width = floorf(ah * fw / fh + 0.5f); vp.TopLeftX = floorf((aw - vp.Width) * 0.5f); vp.TopLeftY = 0; }
+        else { vp.Width = aw; vp.Height = floorf(aw * fh / fw + 0.5f); vp.TopLeftX = 0; vp.TopLeftY = floorf((ah - vp.Height) * 0.5f); }
     }
     ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
     ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
@@ -2699,6 +2719,7 @@ static void present_frame(HWND h, uint32_t fb_va, int fresh)
     if (rt) {
         uint8_t lut[256][4];
         int curve = s_blit_ps_g && s_lut_srv && cs_gpu_gamma(lut);
+        if (s_ov_valid && rt->wide) { wide_bars(rt, 2); rt->unresolved = 1; }      /* the credits play over a menu */
         rt_resolve(rt);
         if (curve) {
             ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_lut_tex, 0, NULL, lut, 256 * 4, 0);

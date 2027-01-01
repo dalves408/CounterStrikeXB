@@ -15,6 +15,11 @@ void  cs_wide_perspective(void);  /* gluPerspective: widen its aspect */
 float cs_wide_frustum_begin(void);/* R_SetFrustum: cull with the wider view; returns what to restore */
 void  cs_wide_frustum_end(float saved);
 
+#ifdef CS_WIDE_ART   /* the back ends: a menu picture's sides on a wide screen (cs_wide_art.c) */
+#include "nv2a_backend.h"
+const Nv2aBatch *cs_wide_art(const Nv2aBatch *pic, const Nv2aTexture *t, const uint8_t *px, uint32_t diffuse, float wide, uint32_t w, uint32_t h);
+#endif
+
 int   cs_wide_anchor(unsigned frame, float lo, float hi, float top, uint32_t tex);   /* 2D in a match: -1 left edge, 0 middle, 1 right */
 
 /* A draw across the whole picture that starts a fraction of a pixel inside
