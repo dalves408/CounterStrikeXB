@@ -122,7 +122,7 @@ def main():
             package.write(args.build / name, name)
         package.writestr('recomplauncher.json', text)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    archive.with_suffix('.zip.sha256').write_text(f'{digest}  {archive.name}\n')
+    archive.with_suffix('.zip.sha256').write_text(f'{digest}  {archive.name}\n', newline='\n')
     print(f'RecompLauncher ZIP: {archive}\nSHA-256: {digest}')
 
 

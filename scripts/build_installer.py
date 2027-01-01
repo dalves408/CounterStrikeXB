@@ -176,7 +176,7 @@ def keep_symbols(version):
 
 def write_sha256(path):
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    path.with_name(path.name + '.sha256').write_text(f'{digest}  {path.name}\n')
+    path.with_name(path.name + '.sha256').write_text(f'{digest}  {path.name}\n', newline='\n')
     return digest
 
 
@@ -198,7 +198,7 @@ def main():
     for rc in ('cs.rc', 'config.rc', 'insignia.rc'):
         set_rc_version(ROOT / 'resources' / rc, args.version)
     if not args.skip_build:
-        run('cmake', '-S', ROOT, '-B', BUILD, '-DCS_RELEASE=ON')
+        run('cmake', '-S', ROOT, '-B', BUILD, '-DCS_RELEASE=ON', '-DCS_TEST_BOT=OFF')
         run('cmake', '--build', BUILD, '--config', CONFIG, '-j', '12',
             '--target', 'cs2_xbox_recomp', 'cs_import', 'config', 'insignia_setup', 'cs_texture_download')
     # The title update as a patch from the disc's default.xbe (scripts/tu_patch.py): installed beside the

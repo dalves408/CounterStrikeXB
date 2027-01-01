@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.view.SurfaceHolder;
+import android.view.View;
 import android.view.WindowManager;
 import org.libsdl.app.SDLActivity;
 
@@ -41,6 +42,29 @@ public class GameActivity extends SDLActivity {
             @Override public void surfaceDestroyed(SurfaceHolder h) { }
         });
         return s;
+    }
+
+    /* Android (11 at least) drops the window's wish to hide the system's bars when a match's new process takes over from
+     * the old one, and SDL's single try to hide them again can come too early: they then cover the buttons at the edges
+     * for the whole match. A player's swipe shows them without dropping the wish, and is left alone. */
+    private static final int BARS_AWAY = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN;
+    private final Runnable mBars = new Runnable() {
+        public void run() {
+            View v = getWindow().getDecorView();
+            if (!hasWindowFocus()) return;
+            if ((v.getSystemUiVisibility() & BARS_AWAY) != BARS_AWAY)
+                v.setSystemUiVisibility(BARS_AWAY | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+            v.postDelayed(this, 1000);
+        }
+    };
+
+    @Override
+    public void onWindowFocusChanged(boolean focus) {
+        super.onWindowFocusChanged(focus);
+        View v = getWindow().getDecorView();
+        v.removeCallbacks(mBars);
+        if (focus) v.post(mBars);
     }
 
     /* Before SDL hears of it, and before the surface goes. */

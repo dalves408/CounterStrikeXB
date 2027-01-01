@@ -11,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include "share.h"
 #undef fprintf
@@ -144,6 +145,37 @@ static char **words(const char *c, int *n)
     v[k] = NULL; *n = k;
     return v;
 }
+#if defined(__linux__) && !defined(__ANDROID__)
+/* Does the AppImage run unpacked (--appimage-extract-and-run, APPIMAGE_EXTRACT_AND_RUN: a system without FUSE)? Its folder
+ * is then on the same disk as the one around it, not a file system of its own. */
+int port_unpacked(void)
+{
+    const char *d = getenv("APPDIR");
+    char up[1100];
+    struct stat a, b;
+    if (!getenv("APPIMAGE") || !d || !*d) return 0;
+    snprintf(up, sizeof up, "%s/..", d);
+    return !stat(d, &a) && !stat(up, &b) && a.st_dev == b.st_dev;
+}
+/* The game again, unpacked: in this same process. The packed file cannot be opened there, and the unpacked one is deleted
+ * once this process ends. No parent is left to wait for. Comes back only if it failed. */
+static void again_here(const char *self, char **v)
+{
+    extern void recomp_exit_hook_run(const char *why);
+    sigset_t none;
+    int i, max = (int)sysconf(_SC_OPEN_MAX);
+    char *pp = getenv("CS_LAUNCH_PARENT") ? strdup(getenv("CS_LAUNCH_PARENT")) : NULL;
+    if (max > 4096 || max < 0) max = 4096;
+    fprintf(stderr, "[PROC] unpacked AppImage: the game starts again in this process\n");
+    recomp_exit_hook_run("firmware");
+    fflush(NULL); usleep(200000);                       /* the log's thread writes the last lines */
+    for (i = 3; i < max; i++) { int f = fcntl(i, F_GETFD); if (f >= 0) fcntl(i, F_SETFD, f | FD_CLOEXEC); }
+    sigemptyset(&none); pthread_sigmask(SIG_SETMASK, &none, NULL);
+    unsetenv("CS_LAUNCH_PARENT");
+    execv(self, v);
+    if (pp) { setenv("CS_LAUNCH_PARENT", pp, 1); free(pp); }
+}
+#endif
 static int spawn(const char *exe, const char *cmd, int out, int err, int suspended, PROCESS_INFORMATION *pi)
 {
     int n = 0, i, k, keep[4], nk = 0, sh = -1, max; char **v = words(cmd, &n), arg[64], path[1100]; const char *run = exe; pid_t pid; sigset_t none;
@@ -154,8 +186,10 @@ static int spawn(const char *exe, const char *cmd, int out, int err, int suspend
     if (access(run, X_OK)) {                             /* the game again, whose program is not in the folder it keeps things in */
         static char self[1100];
         ssize_t l;
-        if (getenv("APPIMAGE")) run = getenv("APPIMAGE");
-        else if ((l = readlink("/proc/self/exe", self, sizeof self - 1)) > 0) { self[l] = 0; run = self; }
+        if ((l = readlink("/proc/self/exe", self, sizeof self - 1)) > 0) self[l] = 0;
+        if (l > 0 && port_unpacked() && !suspended && !strstr(cmd, "--lobby-child")) again_here(self, v);
+        if (getenv("APPIMAGE") && !port_unpacked()) run = getenv("APPIMAGE");
+        else if (l > 0) run = self;
     }
 #endif
     for (i = 1; i + 1 < n; i++) if (!strcmp(v[i], "--lobby-child")) {       /* a game in this room's window: its pipes by number, and its pictures */

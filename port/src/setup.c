@@ -39,6 +39,7 @@ static void say(double done, const char *what)
     snprintf(s_what, sizeof s_what, "%s", what);
     pthread_mutex_unlock(&s_mx);
 }
+extern int port_unpacked(void);                     /* proc.c */
 static const char *own_image(void) { const char *a = getenv("APPIMAGE"); return a && *a ? a : NULL; }
 static void base_of(const char *dir, char *out, size_t n) { snprintf(out, n, "%s/CounterStrikeXB", dir); }
 static int game_in(const char *dir) { char b[1100], g[1200]; base_of(dir, b, sizeof b); snprintf(g, sizeof g, "%s/game_files", b); return port_import_complete(g); }
@@ -90,7 +91,7 @@ static int entry(const char *path, const char *name, const char *comment, const 
     FILE *f = (fopen)(path, "w");
     const char *s;
     if (!f) return 0;
-    fprintf(f, "[Desktop Entry]\nType=Application\nName=%s\nComment=%s\nExec=\"", name, comment);
+    fprintf(f, "[Desktop Entry]\nType=Application\nName=%s\nComment=%s\nExec=%s\"", name, comment, port_unpacked() ? "env APPIMAGE_EXTRACT_AND_RUN=1 " : "");       /* no FUSE here: the shortcut has to say so */
     for (s = program; *s; s++) { if (strchr("\\\"`$", *s)) fputs(*s == '\\' ? "\\\\\\" : "\\\\", f); if (*s == '%') fputc('%', f); fputc(*s, f); }
     fprintf(f, "\"%s\nIcon=counterstrikexb\nTerminal=false\nCategories=Game;\nStartupWMClass=counterstrikexb\n", arg);
     if (fclose(f)) return 0;
@@ -170,13 +171,13 @@ static void *worker(void *u)
 /* ---- where things are at first ---- */
 static void first_guesses(void)
 {
-    char p[1200], l[1400], *s;
+    char p[1200], l[1400], *s, *q;
     const char *img = own_image(), *h = getenv("HOME");
     FILE *f;
     /* an install from before: the menu entry says where */
     menu_folder(p, sizeof p); strncat(p, "/counterstrikexb.desktop", sizeof p - strlen(p) - 1);
     if (!s_dir[0] && (f = (fopen)(p, "r"))) {
-        while (fgets(l, sizeof l, f)) if (!strncmp(l, "Exec=\"", 6) && (s = strrchr(l, '"')) > l + 6) { *s = 0; if ((s = strrchr(l, '/')) && !strchr(l, '\\')) { *s = 0; if (!access(l + 6, W_OK)) snprintf(s_dir, sizeof s_dir, "%s", l + 6); } }
+        while (fgets(l, sizeof l, f)) if (!strncmp(l, "Exec=", 5) && (q = strchr(l, '"')) != NULL && (s = strrchr(l, '"')) > q) { memmove(l + 6, q + 1, strlen(q)); s -= q + 1 - (l + 6); *s = 0; if ((s = strrchr(l, '/')) && !strchr(l, '\\')) { *s = 0; if (!access(l + 6, W_OK)) snprintf(s_dir, sizeof s_dir, "%s", l + 6); } }
         fclose(f);
         if (s_dir[0] && !game_in(s_dir)) s_dir[0] = 0;
     }
@@ -404,7 +405,7 @@ void port_plain_end(void)
         char b[1100];
         base_of(s_dir, b, sizeof b); setenv("CS_DATA_DIR", b, 1);
         strcpy(prog, "/proc/self/exe");
-    } else { unsetenv("APPIMAGE"); unsetenv("APPDIR"); unsetenv("ARGV0"); unsetenv("OWD"); if (chdir(s_dir)) {} }
+    } else { if (port_unpacked()) setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 1); unsetenv("APPIMAGE"); unsetenv("APPDIR"); unsetenv("ARGV0"); unsetenv("OWD"); if (chdir(s_dir)) {} }
     execl(prog, prog, "--play", (char *)NULL);
     fprintf(stderr, "[SETUP] %s could not be started\n", prog);
 }
