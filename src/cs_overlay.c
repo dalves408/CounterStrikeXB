@@ -34,6 +34,7 @@
 #include "cs_mouse.h"
 #include "cs_bot.h"
 #include "cs_wide.h"
+#include "cs_borders.h"
 #include "cs_ui.h"
 #include "cs_page.h"
 #include "cs_pad.h"
@@ -109,9 +110,8 @@ static const char *page_text(CsPage *p, const CsOption *o, int k)
     static char buf[64];
     float a = cs_wide_aspect();                  /* what cs_wide_apply found for this screen */
     (void)p;
-    if (!cs_option_is(o, "widescreen") || !k) return NULL;
-    if (a < 4.0f / 3.0f + 0.01f) return "On (this screen is 4:3)";
-    snprintf(buf, sizeof buf, "On (%s)", cs_settings_aspect_name(a));
+    if (!cs_option_is(o, "widescreen") || o->choice[k].value != 1) return NULL;
+    snprintf(buf, sizeof buf, "Your screen (%s)", cs_settings_aspect_name(a < 4.0f / 3.0f + 0.01f ? 0.0f : a));
     return buf;
 }
 static void page_put(CsPage *p, const CsOption *o, int k)
@@ -124,6 +124,7 @@ static void page_put(CsPage *p, const CsOption *o, int k)
 }
 static void page_act(CsPage *p, const CsOption *o)
 {
+    if (cs_option_is(o, "border-own")) { cs_borders_open(p->status, sizeof p->status); return; }
     if (cs_option_is(o, "pad-reset")) {
         CsSettings d;
         cs_settings_defaults(&d);

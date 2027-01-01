@@ -68,6 +68,8 @@ Source: "{#BuildDir}\SDL3.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\SDL3-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; volk, glslang and the Vulkan headers, built into the game
 Source: "{#BuildDir}\Vulkan-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
+; the pictures for the black bars (src/cs_borders.h)
+Source: "..\borders\*"; DestDir: "{app}\borders"; Flags: ignoreversion recursesubdirs
 ; the import tool only runs during setup; it is not installed
 Source: "{#BuildDir}\cs_import.exe"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall
 ; the title update, as a patch to the disc's default.xbe: used by cs_import, and by the game when an

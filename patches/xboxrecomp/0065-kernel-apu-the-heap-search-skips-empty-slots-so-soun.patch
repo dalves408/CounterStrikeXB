@@ -1,0 +1,112 @@
+From 0063206566a1235f7303d9e0b3e09014cd5e9c6d Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] kernel, apu: the heap search skips empty slots, so sounds are
+ read from the right copy of memory
+
+---
+ src/apu/apu_vp.c                | 32 ++++++++++++++++++++++++++++++++
+ src/kernel/xbox_memory_layout.c | 29 +++++++++++++++++------------
+ 2 files changed, 49 insertions(+), 12 deletions(-)
+
+diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
+index 4214323..281f62b 100644
+--- a/src/apu/apu_vp.c
++++ b/src/apu/apu_vp.c
+@@ -1114,6 +1114,34 @@ static void vp_ring_report(unsigned secs)
+  * Sample fetching from voice buffers
+  * ============================================================ */
+ 
++/* RECOMP_APU_VPAGES: a line for every sound that starts: where each of its pages is read from, and what the window and
++ * RAM hold under the same number. A sound that plays as noise has its pages in the other copy. */
++static void vp_start_line(MCPXAPUState *d, uint32_t v, bool stream, uint32_t ba, uint32_t ebo, uint32_t bytes, hwaddr seg,
++                          uint32_t fmt)
++{
++    static int on = -1;
++    uint32_t i, n = (ba % 0x1000u + bytes + 0xFFFu) / 0x1000u;
++    if (on < 0) on = apu_env_on("RECOMP_APU_VPAGES");
++    if (!on) return;
++    fprintf(stderr, "[APU-START] t=%u v=%u fmt=%08X %s ba=%08X ebo=%u bytes=%u pages=%u:", (unsigned)GetTickCount(), v, fmt,
++            stream ? "stream" : "buffer", stream ? (unsigned)seg : ba, ebo, bytes, n);
++    for (i = 0; i < n && i < 48; i++) {
++        uint32_t a = stream ? (uint32_t)seg + i * 0x1000u
++                            : (uint32_t)get_data_ptr(d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF, ba + i * 0x1000u);
++        fprintf(stderr, " %X%c", a, mcpx_apu_phys_class(a)[0]);
++        if (i == 0 || i == n / 2) {
++            const uint8_t *r = g_apu_ram_ptr + (a & 0x3FFFFFFu), *w = g_apu_ram_ptr + 0x80000000u + (a & 0x3FFFFFFu);
++            int k;
++            fprintf(stderr, "(r");
++            for (k = 0; k < 16; k++) fprintf(stderr, "%02X", r[k]);
++            fprintf(stderr, " w");
++            for (k = 0; k < 16; k++) fprintf(stderr, "%02X", w[k]);
++            fprintf(stderr, ")");
++        }
++    }
++    fprintf(stderr, "\n");
++}
++
+ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+                        int num_samples_requested)
+ {
+@@ -1244,6 +1272,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+     }
+     block_size *= samples_per_block;
+ 
++    if (cbo == 0 && ebo > 255)
++        vp_start_line(d, v, stream, ba, ebo, (adpcm ? (ebo + 1) / ADPCM_SAMPLES_PER_BLOCK : ebo + 1) * (uint32_t)block_size,
++                      segment_offset, voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFFu));
++
+     int sample_count = 0;
+     hwaddr stat_addr = 0;
+     const uint8_t *run = NULL;      /* PCM: the next sample's bytes, good for run_left samples */
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index a1b5d95..00f5e48 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -4593,26 +4593,31 @@ uint32_t xbox_ContiguousInUseBytes(void)
+ static volatile uint8_t g_phys_ram_named[CONTIG_PAGES];
+ 
+ /* The heap block holding `va`, live or free, or -1 when none does. Index
+- * order is address order (empty slots keep the address they had), so the
+- * search finds the last slot starting at or below `va` and steps back over
+- * empty ones. Caller holds g_heap_lock (shared is enough). */
++ * order is address order among the blocks that have a size; the empty slots
++ * merging leaves behind hold address 0, so each probe steps back from them to
++ * a real block. Compared like the others, they sent the search past the block
++ * it was after: a named sound buffer counted as not named, and the APU played
++ * the vertex data the window holds under the same number, a loud squeal, for
++ * as long as the heap looked that way (Counter-Strike, now and then in a
++ * match). Caller holds g_heap_lock (shared is enough). */
+ static int heap_block_at(uint32_t va)
+ {
+     int lo = 0, hi = g_heap_block_count - 1, at = -1;
+     while (lo <= hi) {
+-        int mid = lo + (hi - lo) / 2;
+-        if (g_heap_blocks[mid].addr <= va) {
+-            at = mid;
++        int mid = lo + (hi - lo) / 2, real = mid;
++        while (real >= lo && !g_heap_blocks[real].size)
++            real--;
++        if (real < lo) {
++            lo = mid + 1;       /* nothing but empty slots from lo to mid */
++        } else if (g_heap_blocks[real].addr <= va) {
++            at = real;
+             lo = mid + 1;
+         } else {
+-            hi = mid - 1;
++            hi = real - 1;
+         }
+     }
+-    for (; at >= 0; at--) {
+-        if (!g_heap_blocks[at].size)
+-            continue;
+-        return (uint64_t)va < (uint64_t)g_heap_blocks[at].addr + g_heap_blocks[at].size ? at : -1;
+-    }
++    if (at >= 0 && (uint64_t)va < (uint64_t)g_heap_blocks[at].addr + g_heap_blocks[at].size)
++        return at;
+     return -1;
+ }
+ 
+-- 
+2.56.1.windows.1
+

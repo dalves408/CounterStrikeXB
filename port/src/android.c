@@ -15,6 +15,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #include "port.h"
+#include "cs_settings.h"
+#include "cs_borders.h"
 
 extern char **environ;
 extern void port_set_base(const char *dir);
@@ -135,6 +137,50 @@ void port_android_report(char *out, unsigned n)
     unlink(q);
     snprintf(out, n, "Saved in Downloads as CounterStrikeXB-report.txt. Attach it to an issue at github.com/dalves408/CounterStrikeXB.");
 }
+
+/* F1, Display, Add your own borders: a picture from the phone, into the borders folder (cs_borders.c) and on the screen. */
+static void SDLCALL border_picked(void *u, const char *const *files, int filter)
+{
+    char name[300] = "border", said[200] = "The picture could not be read.";
+    JNIEnv *e = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject a;
+    jclass c;
+    jmethodID m;
+    jstring s, r;
+    size_t n;
+    void *d;
+    int v;
+    (void)u; (void)filter;
+    if (!files) { activity("say", 'T', 0, "This device has no file picker. Put the picture in the borders folder with a cable."); return; }
+    if (!files[0]) return;
+    if (e && (a = (jobject)SDL_GetAndroidActivity()) != NULL) {     /* content://...: its name is the picker's to say */
+        c = (*e)->GetObjectClass(e, a);
+        if ((m = (*e)->GetMethodID(e, c, "nameOf", "(Ljava/lang/String;)Ljava/lang/String;")) != NULL) {
+            const char *t;
+            s = (*e)->NewStringUTF(e, files[0]);
+            if ((r = (jstring)(*e)->CallObjectMethod(e, a, m, s)) != NULL && (t = (*e)->GetStringUTFChars(e, r, NULL)) != NULL) {
+                if (t[0]) snprintf(name, sizeof name, "%s", t);
+                (*e)->ReleaseStringUTFChars(e, r, t);
+            }
+            if (r) (*e)->DeleteLocalRef(e, r);
+            (*e)->DeleteLocalRef(e, s);
+        }
+        if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionDescribe(e); (*e)->ExceptionClear(e); }
+        (*e)->DeleteLocalRef(e, c); (*e)->DeleteLocalRef(e, a);
+    }
+    if ((d = SDL_LoadFile(files[0], &n)) != NULL) {
+        if ((v = cs_borders_add(name, (const unsigned char *)d, n, said, sizeof said)) != 0) { g_cs_settings.border = v; cs_settings_save(&g_cs_settings); }
+        SDL_free(d);
+    }
+    activity("say", 'T', 0, said);
+}
+static void SDLCALL border_ask(void *u)
+{
+    static const SDL_DialogFileFilter F[] = { { "Pictures", "png;jpg;jpeg" } };
+    (void)u;
+    SDL_ShowOpenFileDialog(border_picked, NULL, NULL, F, 1, NULL, false);
+}
+void port_android_border(void) { SDL_RunOnMainThread(border_ask, NULL, false); }
 
 static void env_file(const char *p)
 {

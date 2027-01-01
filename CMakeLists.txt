@@ -93,6 +93,8 @@ set(GAME_SOURCES
     src/cs_overlay.c
     src/cs_page.c
     src/cs_options.c
+    src/cs_borders.c
+    src/cs_border_draw.c
     src/cs_pad.c
     src/cs_gyro.c
     src/cs_ui.c
@@ -147,7 +149,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 )
 target_link_libraries(${PROJECT_NAME} PRIVATE
     d3d11 dxgi dxguid d3dcompiler
-    winmm dbghelp
+    winmm dbghelp shell32
 )
 # The test player (src/cs_bot.c), for watching the game play itself: never in a build for players, so with it the program
 # gets another name, which no installer looks for.
@@ -162,7 +164,8 @@ file(READ .deps/glslang/LICENSE.txt CS_LIC_GLSLANG)
 file(READ .deps/Vulkan-Headers/LICENSE.md CS_LIC_HEADERS)
 file(WRITE ${CMAKE_BINARY_DIR}/Vulkan-LICENSES.txt "volk\n====\n\n${CS_LIC_VOLK}\n\nVulkan-Headers\n==============\n\n${CS_LIC_HEADERS}\n\nglslang\n=======\n\n${CS_LIC_GLSLANG}\n")
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_BINARY_DIR}/Vulkan-LICENSES.txt "$<TARGET_FILE_DIR:${PROJECT_NAME}>/Vulkan-LICENSES.txt")
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_BINARY_DIR}/Vulkan-LICENSES.txt "$<TARGET_FILE_DIR:${PROJECT_NAME}>/Vulkan-LICENSES.txt"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/borders" "$<TARGET_FILE_DIR:${PROJECT_NAME}>/borders")
 if(RECOMP_SDL3_INCLUDE_DIR)
     add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CS_SDL3_DIR}/lib/x64/SDL3.dll" "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
@@ -202,6 +205,8 @@ add_executable(config WIN32
     src/cs_ui.c
     src/cs_page.c
     src/cs_options.c
+    src/cs_borders.c
+    src/cs_border_draw.c
     ${XBOXRECOMP_DIR}/src/input/input_map.c
     ${XBOXRECOMP_DIR}/src/input/keyboard.c
 )
@@ -222,6 +227,7 @@ add_executable(insignia_setup WIN32
     src/cs_settings.c
     src/cs_ui.c
     src/cs_options.c
+    src/cs_borders.c
 )
 target_include_directories(insignia_setup PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(insignia_setup PRIVATE comctl32 comdlg32 shell32 user32 advapi32 gdi32)

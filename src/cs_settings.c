@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cs_options.h"
+#include "cs_borders.h"
 #include "cs_render.h"
 
 const int CS_SET_RATE_HZ[CS_SET_RATES] = { 30, 60, 72 };
@@ -91,8 +92,8 @@ int cs_settings_index(const int *list, int n, int v)
 /* What settings.ini says is one of the choices' words, or a number: then the nearest choice. */
 void cs_settings_load(CsSettings *s)
 {
-    char path[MAX_PATH], v[32], *end;
-    int i, k;
+    char path[MAX_PATH], v[96], *end;
+    int i, k, scanned = 0;
     unsigned seen = 0;
     cs_settings_defaults(s);
     if (!cs_settings_path("settings.ini", path, sizeof path, 0))
@@ -105,8 +106,13 @@ void cs_settings_load(CsSettings *s)
         GetPrivateProfileStringA(o->section, o->key, "", v, sizeof v, path);
         if (!v[0]) continue;
         x = strtod(v, &end);
-        for (k = 0; k < o->n && at < 0; k++) if (!_stricmp(v, o->choice[k].ini)) at = k;
-        if (at < 0 && end != v) {
+        for (;;) {
+            for (k = 0; k < o->n && at < 0; k++) if (!_stricmp(v, o->choice[k].ini)) at = k;
+            if (at >= 0 || scanned || !cs_option_is(o, "border")) break;
+            cs_borders_scan(); scanned = 1;                            /* one of the player's own */
+        }
+        if (at < 0 && end != v && !cs_option_is(o, "border")) {
+            if (cs_option_is(o, "widescreen") && x >= 1 && !strchr(v, ':')) x = 1;      /* 2 was "on" before 1.0.5 */
             if (cs_option_is(o, "frame-rate") && x <= 0) x = 72;      /* uncapped, before 1.0.4 */
             for (k = 0; k < o->n; k++) { double d = fabs(atof(o->choice[k].ini) - x); if (d < best) { best = d; at = k; } }
         }
@@ -157,7 +163,7 @@ int cs_settings_save(const CsSettings *s)
     for (i = 0; i < cs_option_count; i++) {
         const CsOption *o = &cs_options[i];
         const char *want;
-        char now[32];
+        char now[96];
         if (!o->n || !cs_option_here(o, 1)) continue;
         want = o->choice[cs_option_index(o, cs_option_value(s, o))].ini;
         GetPrivateProfileStringA(o->section, o->key, "", now, sizeof now, path);
@@ -257,6 +263,7 @@ void cs_settings_startup(void)
             fprintf(stderr, "[CS-SET] system link with xemu\n");
         }
     }
+    {   char dir[MAX_PATH]; cs_borders_folder(dir, sizeof dir); }   /* there for the player to find, with its README */
     fprintf(stderr, "[CS-SET] scale %d%sx, fullscreen %d, stretch %d, vsync %d, frame rate %d, msaa %d, lighter %d, aniso %d, hi-res textures %d\n",
             g_cs_settings.scale_x2 / 2, (g_cs_settings.scale_x2 & 1) ? ".5" : "", g_cs_settings.fullscreen, g_cs_settings.stretch, g_cs_settings.vsync,
             g_cs_settings.frame_rate, g_cs_settings.msaa, g_cs_settings.light, g_cs_settings.aniso, g_cs_settings.hires);
@@ -337,6 +344,12 @@ float cs_settings_wide_aspect(const CsSettings *s, void *window)
     HMONITOR m;
     float a;
     if (!s->widescreen) return 0.0f;
+    if (s->widescreen > 100) {                  /* a set shape */
+        static const float A[] = { 3.0f / 2, 16.0f / 10, 5.0f / 3, 16.0f / 9, 2.0f, 21.0f / 9 };
+        int i, best = 0;
+        for (i = 1; i < 6; i++) if (fabsf(A[i] * 100 - s->widescreen) < fabsf(A[best] * 100 - s->widescreen)) best = i;
+        return A[best];
+    }
     m = window ? MonitorFromWindow((HWND)window, MONITOR_DEFAULTTOPRIMARY)
                : MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
     mi.cbSize = sizeof mi;
@@ -349,7 +362,7 @@ float cs_settings_wide_aspect(const CsSettings *s, void *window)
 
 const char *cs_settings_aspect_name(float a)
 {
-    static const struct { int w, h; } known[] = { { 16, 9 }, { 16, 10 }, { 21, 9 }, { 5, 3 }, { 3, 2 }, { 4, 3 } };
+    static const struct { int w, h; } known[] = { { 16, 9 }, { 16, 10 }, { 21, 9 }, { 20, 9 }, { 2, 1 }, { 5, 3 }, { 3, 2 }, { 4, 3 } };
     static char buf[16];
     unsigned i;
     if (a <= 0.0f) return "4:3";

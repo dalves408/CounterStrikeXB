@@ -28,6 +28,7 @@
 #include "cs_settings.h"
 #include "cs_voice.h"
 #include "cs_overlay.h"
+#include "cs_borders.h"
 #include "cs_launch.h"
 #include "cs_wide.h"
 #ifdef _WIN32
@@ -57,6 +58,7 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 typedef struct {
     uint32_t va, w, h, used;
     int unresolved, wide;
+    uint32_t scene;                              /* widescreen: as frame3d, and for a copy of such a picture */
     uint32_t frame3d, framemenu;                /* widescreen: s_frame + 1 of the last 3D draw, of the last 4:3 menu picture */
     uint32_t tw, th;
     VkrImage *tex, *ms;                         /* what is sampled and shown; the samples, with MSAA */
@@ -722,7 +724,7 @@ static void wide_place(Rt *rt, float lo, float hi, float top, const Nv2aTexture 
     if (lo <= 8.0f && hi >= 632.0f) {
         int k;
         if (!t || rt->frame3d == s_frame + 1) return;
-        for (k = 0; k < MAX_RT; k++) if (s_rt[k].tex && s_rt[k].wide && s_rt[k].va == PHYS(t->offset)) return;
+        for (k = 0; k < MAX_RT; k++) if (s_rt[k].tex && s_rt[k].wide && s_rt[k].va == PHYS(t->offset)) { if (s_rt[k].scene > rt->scene) rt->scene = s_rt[k].scene; return; }
         *bars = 1;
         rt->framemenu = s_frame + 1;
         off = (W - 640.0f) * 0.5f;
@@ -742,7 +744,7 @@ static void wide_2d(Rt *rt, const Nv2aBatch *b, float *xs, float *xo, float *ys,
     *xs = *ys = 1.0f; *xo = *yo = 0.0f; *bars = 0;
     if (!b->count) return;
     for (i = 0; i < b->count; i++)
-        if (!isinf(b->vertices[i].rhw) && fabsf(b->vertices[i].rhw - 1.0f) > 1e-5f) { rt->frame3d = s_frame + 1; return; }
+        if (!isinf(b->vertices[i].rhw) && fabsf(b->vertices[i].rhw - 1.0f) > 1e-5f) { rt->frame3d = rt->scene = s_frame + 1; return; }
     px = (float)rt->w / 640.0f;
     for (i = 0; i < b->count; i++) {
         float x = b->vertices[i].x / px;
@@ -900,7 +902,7 @@ static int vk_draw_program(const Nv2aSurface *s, const Nv2aBatch *b, const Nv2aP
             if (xs == 1.0f) cs_edge_fit(lo, hi, (float)rt->w / ax, (float)rt->tw * ax / (float)rt->w, s_msaa, &xs, &xo);
             cs_edge_fit(top, low, (float)rt->h / ay, (float)rt->th * ay / (float)rt->h, s_msaa, &ys, &yo);
         }
-        else rt->frame3d = s_frame + 1;
+        else rt->frame3d = rt->scene = s_frame + 1;
     }
     ds = get_ds(s, r->zeta_va);
     if (!bind_state(&d, s, b, rt, ds)) { st_nops++; return 1; }
@@ -1076,6 +1078,27 @@ static VkrImage *gamma_lut(void)
     return im;
 }
 
+/* Where the picture goes in a window of W x H; with Stretch, all of it. Then the part that is the game: a menu is 4:3 in
+ * the middle of a wide picture, and the border (cs_borders.h) covers the rest. */
+static void picture_rect(const Rt *rt, float W, float H, float *x, float *y, float *w, float *h)
+{
+    float fw = rt ? (float)rt->tw : 480.0f * cs_wide_aspect(), fh = rt ? (float)rt->th : 480.0f;
+    if (fw < fh * 1.3f) fh *= 0.5f; /* a match's first frame can show the scene at the Xbox's double height */
+    if (g_cs_settings.stretch) { *x = *y = 0; *w = W; *h = H; }
+    else if (W * fh > H * fw) { *h = H; *w = floorf(H * fw / fh + 0.5f); *x = floorf((W - *w) * 0.5f); *y = 0; }
+    else { *w = W; *h = floorf(W * fh / fw + 0.5f); *x = 0; *y = floorf((H - *h) * 0.5f); }
+}
+static int border(const Rt *rt, float W, float H, CsBorderPiece *p, unsigned *version)
+{
+    float x, y, w, h;
+    picture_rect(rt, W, H, &x, &y, &w, &h);
+    if ((!rt || (rt->wide && (!rt->scene || rt->scene + 2 < s_frame))) && s_wide_k > 1.0f && !g_cs_settings.stretch) {      /* nothing 3D: a menu, a movie */
+        w = floorf(w / s_wide_k + 0.5f);
+        x = floorf((W - w) * 0.5f);
+    }
+    return cs_border_pieces((int)W, (int)H, (int)x, (int)y, (int)w, (int)h, p, version);
+}
+
 static void present_frame(uint32_t fb_va)
 {
     static const float black[4] = { 0, 0, 0, 1 };
@@ -1085,8 +1108,12 @@ static void present_frame(uint32_t fb_va)
     VkrImage *out, *lim[LAYERS], *lut = NULL;
     VkrLayer l[LAYERS];
     Rt *rt = NULL;
-    float x, y, w, h, W, H, fw, fh;
-    int i, n, movie = 0;
+    float x, y, w, h, W, H;
+    static int win_w, win_h;                    /* the window's picture, the last time */
+    CsBorderPiece piece[CS_BORDER_PIECES];
+    VkrImage *pim[CS_BORDER_PIECES] = { NULL };
+    unsigned pver = 0;
+    int i, n, movie = 0, pieces = 0;
     double t0;
 
     for (i = 0; i < MAX_RT; i++) if (s_rt[i].tex && s_rt[i].va == PHYS(fb_va) && (!rt || s_rt[i].w == 640)) rt = &s_rt[i];
@@ -1105,6 +1132,13 @@ static void present_frame(uint32_t fb_va)
     n = vkr_host_layers(l, LAYERS);
     for (i = 0; i < n; i++) lim[i] = layer_image(&l[i]);
     vkr_host_layers_done();
+    if (!win_w) vkr_window_size(&win_w, &win_h);
+    if (fb_va != ~0u) pieces = border(rt, (float)win_w, (float)win_h, piece, &pver);
+    for (i = 0; i < pieces; i++) {
+        VkrLayer b = { 0 };
+        b.id = 0xB0DE0000u + (uint32_t)i; b.version = pver; b.w = (uint32_t)piece[i].w; b.h = (uint32_t)piece[i].h; b.px = piece[i].px;
+        pim[i] = layer_image(&b);
+    }
     t0 = cs_now_ms();
     out = vkp_begin();
     st_acquire += cs_now_ms() - t0;
@@ -1112,16 +1146,16 @@ static void present_frame(uint32_t fb_va)
         W = (float)out->w; H = (float)out->h;
         vkr_set_targets(&out, NULL, 1, NULL, VK_NULL_HANDLE);
         vkr_clear_targets(1, black, 0, 0, 0, NULL);
-        fw = rt ? (float)rt->tw : 640.0f; fh = rt ? (float)rt->th : 480.0f;
-        if (g_cs_settings.stretch) { x = y = 0; w = W; h = H; }
-        else if (W * fh > H * fw) { h = H; w = floorf(H * fw / fh + 0.5f); x = floorf((W - w) * 0.5f); y = 0; }
-        else { w = W; h = floorf(W * fh / fw + 0.5f); x = 0; y = floorf((H - h) * 0.5f); }
+        picture_rect(rt, W, H, &x, &y, &w, &h);
         if (rt) { s_lut = lut; quad(rt->tex, x, y, w, h, W, H, 0); s_lut = NULL; }
         else quad(s_white, 0, 0, W, H, W, H, 3);         /* the clear alone would need another way to write to a window */
         if (movie) {
-            float mw = rt && rt->wide && !g_cs_settings.stretch ? w / s_wide_k : w;     /* 4:3 in the middle of a wide picture */
+            float mw = (!rt || rt->wide) && !g_cs_settings.stretch ? w / s_wide_k : w;     /* 4:3 in the middle of a wide picture */
             quad(ov_im, x + (w - mw) * 0.5f, y, mw, h, W, H, 1);
         }
+        if (win_w == (int)out->w && win_h == (int)out->h)           /* made for the window as it is */
+            for (i = 0; i < pieces; i++) if (pim[i]) quad(pim[i], (float)piece[i].x, (float)piece[i].y, (float)piece[i].w, (float)piece[i].h, W, H, 0);
+        win_w = (int)out->w; win_h = (int)out->h;
         for (i = 0; i < n; i++) if (lim[i]) quad(lim[i], (float)l[i].x, (float)l[i].y, (float)l[i].w, (float)l[i].h, W, H, l[i].opaque ? 0 : 2);
         t0 = cs_now_ms();
         vkp_end();

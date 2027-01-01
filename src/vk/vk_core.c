@@ -99,15 +99,14 @@ static VkDescriptorPool s_dpool[RING][DPOOL_MAX];
 static int s_dpool_n[RING], s_dpool_cur[RING];
 static int s_no_push = -1;
 
-/* 1 on Qualcomm's own drivers of Vulkan 1.3 and later. Theirs of an Adreno 740 (512.676.53, 2023-12) writes into
- * memory it has freed in vkCmdPushDescriptorSetKHR, at the first full-screen draw of every start (issue #59, caught
- * by GWP-ASan; with pools it plays). Which other versions have the fault is not known, so all of that generation are
- * off; the Vulkan 1.1 ones (Adreno 619 and 710 phones) push without trouble. Mesa's Turnip has the same vendor id,
- * but numbers its versions its own way: 512 is Qualcomm's. */
+/* 1 on Qualcomm's own drivers. Theirs of an Adreno 740 (512.676.53, 2023-12) writes into memory it has freed in
+ * vkCmdPushDescriptorSetKHR, at the first full-screen draw of every start (issue #59, caught by GWP-ASan; with pools it
+ * plays). The Vulkan 1.1 ones (Adreno 619 and 710 phones) push without trouble, but copy the whole set at every push:
+ * 60 % of the recording thread's time on an Adreno 710 (moto g stylus 2024, 2027-01-01), which the cached sets of
+ * bind_cached do not cost. Mesa's Turnip has the same vendor id, but numbers its versions its own way: 512 is Qualcomm's. */
 static int push_desc_unsafe(void)
 {
-    return vkr.props.vendorID == 0x5143 && VK_VERSION_MAJOR(vkr.props.driverVersion) == 512 &&
-           vkr.props.apiVersion >= VK_API_VERSION_1_3;
+    return vkr.props.vendorID == 0x5143 && VK_VERSION_MAJOR(vkr.props.driverVersion) == 512;
 }
 
 /* Qualcomm's own drivers before 512.400 (an Adreno 506 with 512.331 of 2018, Vulkan 1.1): a depth written by the pixel

@@ -26,7 +26,7 @@ for d in "$LIBS"/*/; do
     abi=$(basename "$d"); mkdir -p "$OUT/stage/lib/$abi"
     for l in libmain.so libSDL3.so; do "$STRIP" --strip-debug -o "$OUT/stage/lib/$abi/$l" "$d/$l"; done
 done
-cp "$TU" "$OUT/stage/assets/cs_tu.xbepatch"
+cp "$TU" "$OUT/stage/assets/cs_tu.xbepatch"; cp -r "$APP/../../borders" "$OUT/stage/assets/"
 R=$APP/../..; cp "$R/LICENSE" "$OUT/stage/assets/LICENSE.txt"; cp "$R/port/LICENSE-MIT.txt" "$OUT/stage/assets/"; cp "$SDL_SRC/LICENSE.txt" "$OUT/stage/assets/SDL3-LICENSE.txt"
 (cd "$OUT" && python3 - <<'PY'
 import os, zipfile

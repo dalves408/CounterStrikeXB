@@ -130,9 +130,15 @@ Half-Life's default speed times the sensitivity you pick (0.5x to 3x), optionall
 buttons and wheel are keys like any other. In the intros and menus, left click is START and right click is B. While
 mouse aim is on the pointer stays hidden in the middle of the picture; F9 frees it.
 
-**Widescreen** (F1 or `config.exe`) takes the shape of the screen the game is on, 16:9, 16:10 or up to 21:9, and shows
-more of the world at the sides, keeping the vertical view. The HUD keeps its shape (the radar at the left edge, the
+**Picture shape** (F1 or `config.exe`) is the Xbox's 4:3, the shape of the screen the game is on (up to 21:9), or a set
+one: 3:2, 16:10, 5:3, 16:9, 2:1 or 21:9. Wider than 4:3 is true widescreen: it shows more of the world at the sides,
+keeping the vertical view. The HUD keeps its shape (the radar at the left edge, the
 bottom row with its 4:3 spacing), and the menus stay 4:3 in the middle. The window opens in that shape too.
+
+**Borders** fill what would be black beside the game, or above and below it. Eight come with the game. For your own, put a
+PNG or JPG picture in the `borders` folder beside `settings.ini` (**Add your own borders** in F1, Display opens it; on
+Android it picks a picture from the phone), and choose it under Border. [borders/README.txt](borders/README.txt), also in
+that folder, says how to make one that fits every screen.
 
 **Voice chat** (Microphone in F1 or `config.exe`; off by default) works in system link and Xbox Live matches, as with the
 Xbox's headset, with Windows' default microphone. Always on sends your voice whenever you speak, and Push to talk only
@@ -141,7 +147,7 @@ still hear the others, through the game's own sound. A PC has no echo removal, s
 or headphones. The controllers' buttons are all taken by the game, so push to talk is a keyboard key.
 
 **Xbox Live stays controller only and 4:3**, because it is shared with players on Xboxes and xemu: while mouse aim or
-widescreen is on, choosing Xbox Live does not open it. A notice says why and turns them off with one button (Off),
+widescreen (a picture wider than 4:3) is on, choosing Xbox Live does not open it. A notice says why and turns them off with one button (Off),
 after which Xbox Live opens as usual. Nothing reaches Insignia while mouse aim is on, and a match started from Xbox
 Live never reads the mouse and is always 4:3. Single player, training and System Link, including over a VPN, keep
 both.
@@ -162,7 +168,8 @@ these as you play, saving them as you go:
 | Render scale | 1x (480p, the original, default), 2x (1080p), 3x (1440p), 4x (4K, lighter), 4.5x (4K), 5x (4K, sharpest); pick your screen, 4x and up need a fast graphics card |
 | Fullscreen | borderless, on the window's monitor (default on) |
 | Stretch image | fill the window instead of keeping its shape |
-| Widescreen | off (4:3, default) / on (your screen's shape; not on Xbox Live) |
+| Picture shape | 4:3 (the Xbox's, default), your screen's, 3:2, 16:10, 5:3, 16:9, 2:1, 21:9 (Xbox Live is 4:3 only) |
+| Border | a picture in the black bars: Off, Blueprint (default), Radar, Desert, Crates, Steel, Camouflage, Hazard, Midnight, or your own |
 | VSync | on / off |
 | Show FPS | off / on |
 | Drawn with | Vulkan (default), Direct3D 11 (Windows) |
@@ -345,6 +352,7 @@ checks every file. `python scripts\index_texture_pack.py <asset-root>` builds a 
   the F1/Esc menus, relaunch handling, the downloadable maps, Xbox Live account recovery, logs.
 - `src/cs_options.json` - every setting, for the menus, the settings program and RecompLauncher
   (`python scripts\make_options.py` after a change).
+- `borders/` - the border pictures (drawn by `scripts/make_borders.py`) and how to make your own
 - `config/` - `config.exe`, the settings and controls program.
 - `port/` - Linux and Android: the window, touch controls, Setup (`port/src/setup.c`), and the packages
   (`port/linux/build_appimage.sh`, `port/android/build_apk.sh`).
@@ -364,7 +372,7 @@ CounterStrikeXB is under the [PolyForm Strict License 1.0.0](LICENSE): you may r
 personal, noncommercial use, but not change it or share copies, changed or not. Get the game from this project's
 [releases](https://github.com/dalves408/CounterStrikeXB/releases). The toolkit patches in `patches/xboxrecomp/` stay
 under the toolkit's MIT License. `SDL3.dll`, shipped beside the game, is SDL's own build under its zlib License
-(`SDL3-LICENSE.txt`). The Vulkan renderer builds in volk, the Vulkan headers and glslang (`Vulkan-LICENSES.txt`).
+(`SDL3-LICENSE.txt`). The Vulkan renderer builds in volk, the Vulkan headers and glslang (`Vulkan-LICENSES.txt`). Border pictures are read with stb_image (public domain).
 
 **Why:** the game signs in to Xbox Live through Insignia, a community-run service shared with players on real
 consoles. Keeping modified builds off it protects everyone there from cheating. Bug reports and suggestions are

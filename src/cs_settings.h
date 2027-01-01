@@ -8,10 +8,14 @@
  *                               1080p, 1440p, then 4K (4.5x is exactly its 2160 lines).
  *   fullscreen        0/1       borderless fullscreen at start (F11 / Alt+Enter toggle)
  *   stretch           0/1       fill the window instead of keeping 4:3
- *   widescreen        0/1       on: the picture takes the shape of the screen the game is on
- *                               (16:9, 16:10, up to 21:9), showing more of the world at the
- *                               sides with the HUD kept at its shape (cs_wide.c). Xbox Live
- *                               stays 4:3: its menu stays closed while it is on. (Older 2 = on.)
+ *   widescreen        0         the Xbox's 4:3
+ *                     1         the shape of the screen the game is on (up to 21:9). (Older 2 = this too.)
+ *                     3:2, 16:10, 5:3, 16:9, 2:1, 21:9   that shape on every screen
+ *                               Wider shapes show more of the world at the sides with the HUD kept
+ *                               at its shape (cs_wide.c). Xbox Live stays 4:3: its menu stays
+ *                               closed while this is not 0.
+ *   border            off, or the name of a picture that fills the black bars: one of the game's
+ *                               or the player's own, in borders\ beside settings.ini (cs_borders.c)
  *   vsync             0/1
  *   frame_rate        30, 60 (default), 72. The game's own limit (its fps_max)
  *                               is 72, and 72 is only offered on a monitor it
@@ -51,7 +55,8 @@ typedef struct {
     int scale_x2;     /* twice the render scale: 2, 4, 6, 8, 9, 10 (4.5x is 9) */
     int fullscreen;   /* 0/1 */
     int stretch;      /* 0/1 */
-    int widescreen;   /* 0/1: off (4:3), or the screen's own shape */
+    int widescreen;   /* 0 4:3, 1 the screen's own shape, else the shape itself: a hundred times width / height (178 is 16:9) */
+    int border;       /* the picture in the black bars: which of the option's choices (cs_borders.c); 0 none */
     int vsync;        /* 0/1 */
     int frame_rate;   /* Hz: 30, 60, 72 */
     int msaa;         /* 1, 2, 4, 8 */
@@ -107,9 +112,9 @@ int cs_settings_index(const int *list, int n, int v);
  * more (120 Hz included), or when its refresh rate is a multiple of 72
  * (144 Hz); else 60. *hz and *vrr, when given, say why. */
 int cs_settings_rate_max(void *monitor, int *hz, int *vrr);
-/* Widescreen: the picture's aspect (width / height) for the monitor that
- * window (an HWND; NULL: the main monitor) is on -- its resolution's shape,
- * 21:9 at most -- or 0 when widescreen is off or the screen is 4:3 or narrower. */
+/* The picture's aspect (width / height): the set one, or that of the monitor
+ * window (an HWND; NULL: the main monitor) is on, 21:9 at most -- or 0 for
+ * 4:3 (chosen, or the screen's own or a narrower one). */
 float cs_settings_wide_aspect(const CsSettings *s, void *window);
 /* "16:9", "16:10", "21:9"... for an aspect (or "1.85:1"); 0 gives "4:3". */
 const char *cs_settings_aspect_name(float aspect);

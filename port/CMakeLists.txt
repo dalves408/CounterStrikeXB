@@ -71,7 +71,7 @@ target_include_directories(game_code PRIVATE ${CS_INCLUDES})
 
 set(CS_SOURCES
     ${SRC}/recomp_manual.c ${SRC}/cs_gpu.c ${SRC}/cs_kernel.c ${SRC}/cs_account.c ${SRC}/cs_launch.c
-    ${SRC}/cs_settings.c ${SRC}/cs_overlay.c ${SRC}/cs_ui.c ${SRC}/cs_page.c ${SRC}/cs_options.c ${SRC}/cs_pad.c ${SRC}/cs_gyro.c ${SRC}/cs_keys.c ${SRC}/cs_content.c ${SRC}/cs_mouse.c ${SRC}/cs_bot.c
+    ${SRC}/cs_settings.c ${SRC}/cs_overlay.c ${SRC}/cs_ui.c ${SRC}/cs_page.c ${SRC}/cs_options.c ${SRC}/cs_borders.c ${SRC}/cs_border_draw.c ${SRC}/cs_pad.c ${SRC}/cs_gyro.c ${SRC}/cs_keys.c ${SRC}/cs_content.c ${SRC}/cs_mouse.c ${SRC}/cs_bot.c
     ${SRC}/cs_wide.c ${SRC}/cs_voice.c ${SRC}/cs_vsh_hlsl.c ${SRC}/cs_rc_hlsl.c
     src/main_posix.c src/render_null.c src/diag_posix.c src/window.c
     src/share_none.c src/mouse.c src/touch.c src/firstrun_posix.c src/identity.c src/live.c
@@ -121,6 +121,7 @@ else()
     target_link_libraries(counterstrikexb PRIVATE volk)
     target_link_libraries(counterstrikexb PRIVATE lzma7z)
     target_link_libraries(counterstrikexb PRIVATE pthread)
+    add_custom_command(TARGET counterstrikexb POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory ${CS_ROOT}/borders $<TARGET_FILE_DIR:counterstrikexb>/borders)
 endif()
 target_compile_options(counterstrikexb PRIVATE -O2 -fms-extensions -fshort-wchar -Wno-everything)
 target_include_directories(counterstrikexb PRIVATE ${CS_INCLUDES})

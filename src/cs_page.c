@@ -3,6 +3,7 @@
 #include <string.h>
 #include "cs_page.h"
 #include "cs_ui.h"
+#include "cs_borders.h"
 
 #define KEYS(p) ((p)->tab == CS_TAB_KEYS_PAGE)
 #define KEYS_SPLIT 14                               /* the keys page: the right column's first action */
@@ -39,6 +40,7 @@ void cs_page_open(CsPage *p)
 static int count(CsPage *p, const CsOption *o) { return p->count ? p->count(p, o) : o->n; }
 static int get(CsPage *p, const CsOption *o) { return p->get ? p->get(p, o) : cs_option_index(o, cs_option_value(p->set, o)); }
 
+static void draw_preview(CsPage *p, HDC dc, const CsUiFonts *f, int x, int y, int below);
 static void draw_options(CsPage *p, HDC dc, const CsUiFonts *f, int x, int y)
 {
     int top[2], i;
@@ -62,6 +64,42 @@ static void draw_options(CsPage *p, HDC dc, const CsUiFonts *f, int x, int y)
         } else csui_button(dc, f, &r, o->label, i == p->sel);
         top[c] += csui_px(f, 38);
     }
+    if (p->sel >= 0 && p->sel < p->rows && (cs_option_is(p->row[p->sel], "border") || cs_option_is(p->row[p->sel], "widescreen") || cs_option_is(p->row[p->sel], "stretch")))
+        draw_preview(p, dc, f, x, y, top[1]);
+}
+
+/* While the picture's shape or the border is being chosen: what the screen will look like (the page covers the game). */
+static void draw_preview(CsPage *p, HDC dc, const CsUiFonts *f, int x, int y, int below)
+{
+    CsSettings s = *p->set;
+    BITMAPINFO bi;
+    RECT r;
+    const uint32_t *px;
+    float game = cs_settings_wide_aspect(&s, NULL), scr;
+    int w, h, gw, gh, room = y + csui_px(f, 500) - below, side = x + csui_px(f, 40) - csui_px(f, 24), menus = 0;
+    s.widescreen = 1;
+    scr = cs_settings_wide_aspect(&s, NULL);
+    if (scr <= 0.0f) scr = 4.0f / 3.0f;
+    if (game <= 0.0f) game = 4.0f / 3.0f;
+    h = room < csui_px(f, 130) ? csui_px(f, 130) : room > csui_px(f, 206) ? csui_px(f, 206) : room;
+    if (game > scr * 0.99f && game < scr * 1.01f && scr > 1.4f && cs_option_is(p->row[p->sel], "border")) { game = 4.0f / 3.0f; menus = 1; }   /* the match fills the screen: the 4:3 menus have it */
+    if (room >= csui_px(f, 130)) side = 0; else if (side < csui_px(f, 150)) return;      /* a page with more rows: beside it, where the screen is wide */
+    w = (int)(h * scr + 0.5f);
+    if (side && w > side) { w = side; h = (int)(w / scr + 0.5f); }
+    if (w > csui_px(f, 400)) { w = csui_px(f, 400); h = (int)(w / scr + 0.5f); }
+    gw = w; gh = h;
+    if (p->set->stretch) ; else if (game < scr) gw = (int)(h * game + 0.5f); else gh = (int)(w / game + 0.5f);
+    if (gw > w - 3) gw = w; if (gh > h - 3) gh = h;          /* the same shape */
+    if (!(px = cs_border_preview(p->set->border, w, h, gw, gh))) return;
+    if (side) SetRect(&r, x + csui_px(f, 932) + (side - w) / 2, y + csui_px(f, 300) - h / 2, 0, 0);
+    else SetRect(&r, x + csui_px(f, 710) - w / 2, y + csui_px(f, 504) - h, 0, 0);
+    r.right = r.left + w; r.bottom = r.top + h;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    {   RECT e = r; InflateRect(&e, csui_px(f, 2), csui_px(f, 2)); csui_slant(dc, &e, 0, CSUI_EDGE, CSUI_EDGE); }
+    StretchDIBits(dc, r.left, r.top, w, h, 0, 0, w, h, px, &bi, DIB_RGB_COLORS, SRCCOPY);
+    csui_text(dc, f->body, RGB(255, 255, 255), &r, p->set->stretch ? "stretched" : menus ? "4:3 menus" : cs_settings_aspect_name(game), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
 static void draw_keys(CsPage *p, HDC dc, const CsUiFonts *f, int x, int y)
@@ -179,6 +217,7 @@ static void change(CsPage *p, int row, int dir)
     int n;
     p->status[0] = 0;
     if (!o->n) { if (p->act) p->act(p, o); return; }
+    if (cs_option_is(o, "border")) cs_borders_scan();        /* a picture added a moment ago */
     n = count(p, o);
     if (n < 1) return;
     n = (get(p, o) + dir + n) % n;

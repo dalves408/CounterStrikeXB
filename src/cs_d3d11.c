@@ -64,6 +64,7 @@
 #include "cs_settings.h"
 #include "cs_voice.h"
 #include "cs_overlay.h"
+#include "cs_borders.h"
 #include "cs_launch.h"
 #include "cs_wide.h"
 #include "video/video_player.h"
@@ -101,6 +102,7 @@ typedef struct {
     int unresolved;                /* MSAA: drawn since the last resolve */
     int wide;                      /* widescreen: made s_wide_k times wider than 4:3 (cs_wide.c) */
     uint32_t frame3d;              /* widescreen: s_frame + 1 of the last 3D draw into it */
+    uint32_t scene;                 /* widescreen: as frame3d, and for a copy of such a picture */
     uint32_t framemenu;            /* widescreen: s_frame + 1 of the last 4:3 menu picture drawn into it */
     UINT tw, th;                   /* the texture's own size */
     ID3D11Texture2D *tex, *stage, *ms;
@@ -1388,7 +1390,7 @@ static void wide_place(Rt *rt, float lo, float hi, float top, const Nv2aTexture 
         int k;
         if (!t || rt->frame3d == s_frame + 1) return;
         for (k = 0; k < MAX_RT; k++)
-            if (s_rt[k].tex && s_rt[k].wide && s_rt[k].va == PHYS(t->offset)) return;
+            if (s_rt[k].tex && s_rt[k].wide && s_rt[k].va == PHYS(t->offset)) { if (s_rt[k].scene > rt->scene) rt->scene = s_rt[k].scene; return; }
         *bars = 1;                                     /* after the draw: a big triangle overhangs */
         rt->framemenu = s_frame + 1;
         off = (W - 640.0f) * 0.5f;
@@ -1421,7 +1423,7 @@ static void wide_2d(Rt *rt, const Nv2aBatch *b, float *xs, float *xo, float *ys,
     *xs = *ys = 1.0f; *xo = *yo = 0.0f; *bars = 0;
     if (!b->count) return;
     for (i = 0; i < b->count; i++)
-        if (!isinf(b->vertices[i].rhw) && fabsf(b->vertices[i].rhw - 1.0f) > 1e-5f) { rt->frame3d = s_frame + 1; return; }
+        if (!isinf(b->vertices[i].rhw) && fabsf(b->vertices[i].rhw - 1.0f) > 1e-5f) { rt->frame3d = rt->scene = s_frame + 1; return; }
     px = (float)rt->w / 640.0f;                        /* real pixels per title pixel (anti-aliasing) */
     for (i = 0; i < b->count; i++) {
         float x = b->vertices[i].x / px;
@@ -2292,7 +2294,7 @@ static int cs_draw_program(const Nv2aSurface *s, const Nv2aBatch *b, const Nv2aP
             if (wxs == 1.0f) cs_edge_fit(lo, hi, (float)rt->w / ax, (float)rt->tw * ax / (float)rt->w, s_msaa, &wxs, &wxo);
             cs_edge_fit(top, low, (float)rt->h / ay, (float)rt->th * ay / (float)rt->h, s_msaa, &wys, &wyo);
         }
-        else rt->frame3d = s_frame + 1;
+        else rt->frame3d = rt->scene = s_frame + 1;
     }
     ds = get_ds(s, r->zeta_va);
 
@@ -2612,6 +2614,44 @@ static void frame_latency_limit(void)
 static int pace_hz(void);
 static UINT pace_interval(void);
 
+/* The border (cs_borders.h) in the bars beside the picture, and beside a menu's 4:3 picture in a wide one. */
+static void border_draw(const Rt *rt, D3D11_VIEWPORT vp)
+{
+    static struct { ID3D11Texture2D *tex; ID3D11ShaderResourceView *srv; } s[CS_BORDER_PIECES];
+    static unsigned made;
+    CsBorderPiece p[CS_BORDER_PIECES];
+    unsigned ver;
+    int i, n;
+    if ((!rt || (rt->wide && (!rt->scene || rt->scene + 2 < s_frame))) && s_wide_k > 1.0f && !g_cs_settings.stretch) {      /* nothing 3D: a menu, a movie */
+        vp.Width /= s_wide_k;
+        vp.TopLeftX = ((float)s_bb_w - vp.Width) * 0.5f;
+    }
+    n = cs_border_pieces((int)s_bb_w, (int)s_bb_h, (int)(vp.TopLeftX + 0.5f), (int)(vp.TopLeftY + 0.5f), (int)(vp.Width + 0.5f), (int)(vp.Height + 0.5f), p, &ver);
+    if (!n) return;
+    if (ver != made) {
+        made = ver;
+        for (i = 0; i < CS_BORDER_PIECES; i++) { SAFE_REL(s[i].srv); SAFE_REL(s[i].tex); }
+        for (i = 0; i < n; i++) {
+            D3D11_TEXTURE2D_DESC td; D3D11_SUBRESOURCE_DATA sd;
+            memset(&td, 0, sizeof td); td.Width = (UINT)p[i].w; td.Height = (UINT)p[i].h; td.MipLevels = td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            sd.pSysMem = p[i].px; sd.SysMemPitch = (UINT)p[i].w * 4; sd.SysMemSlicePitch = 0;
+            if (SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, &sd, &s[i].tex)))
+                ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s[i].tex, NULL, &s[i].srv);
+        }
+    }
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, NULL, NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_PSSetShader(s_ctx, s_blit_ps, NULL, 0);
+    for (i = 0; i < n; i++) {
+        D3D11_VIEWPORT q;
+        if (!s[i].srv) continue;
+        q.TopLeftX = (float)p[i].x; q.TopLeftY = (float)p[i].y; q.Width = (float)p[i].w; q.Height = (float)p[i].h; q.MinDepth = 0; q.MaxDepth = 1;
+        ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &q);
+        ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &s[i].srv);
+        ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    }
+}
+
 static void present_frame(HWND h, uint32_t fb_va, int fresh)
 {
     Rt *rt = NULL;
@@ -2642,7 +2682,8 @@ static void present_frame(HWND h, uint32_t fb_va, int fresh)
     ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_bb_rtv, black);
     {   /* the picture: 4:3 in the middle, or the whole window with Stretch */
         float aw = (float)s_bb_w, ah = (float)s_bb_h;
-        float fw = rt ? (float)rt->tw : 640.0f, fh = rt ? (float)rt->th : 480.0f;
+        float fw = rt ? (float)rt->tw : 480.0f * cs_wide_aspect(), fh = rt ? (float)rt->th : 480.0f;
+        if (fw < fh * 1.3f) fh *= 0.5f; /* a match's first frame can show the scene at the Xbox's double height */
         vp.MinDepth = 0; vp.MaxDepth = 1;
         if (g_cs_settings.stretch) { vp.TopLeftX = vp.TopLeftY = 0; vp.Width = aw; vp.Height = ah; }
         else if (aw * fh > ah * fw) { vp.Height = ah; vp.Width = ah * fw / fh; vp.TopLeftX = (aw - vp.Width) * 0.5f; vp.TopLeftY = 0; }
@@ -2681,7 +2722,7 @@ static void present_frame(HWND h, uint32_t fb_va, int fresh)
     }
     if (s_ov_valid) {
         D3D11_VIEWPORT q = vp;   /* the movie overlay is 640x480: 4:3 in the middle of a wide picture */
-        if (rt && rt->wide && !g_cs_settings.stretch) {
+        if ((!rt || rt->wide) && !g_cs_settings.stretch) {
             q.Width = vp.Width / s_wide_k;
             q.TopLeftX = vp.TopLeftX + (vp.Width - q.Width) * 0.5f;
         }
@@ -2692,6 +2733,7 @@ static void present_frame(HWND h, uint32_t fb_va, int fresh)
         ID3D11DeviceContext_Draw(s_ctx, 3, 0);
         ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
     }
+    border_draw(rt, vp);
     if (s_dlog) {   /* RECOMP_CS_DRAWLOG: the frame number as 16 squares top left (white = 1), to match screen grabs */
         static ID3D11ShaderResourceView *black;
         int bit;

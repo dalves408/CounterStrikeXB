@@ -84,7 +84,7 @@ def manifest():
         'actions': [
             {'id': 'open-saves', 'label': 'Open the save folder', 'open': 'saves'},
             {'id': 'open-data', 'label': 'Open the settings folder', 'open': 'data',
-             'help': 'settings.ini and keymap.ini (the keyboard; F1 in the game changes it), and your Xbox Live identity if you added one.'},
+             'help': 'settings.ini, keymap.ini (the keyboard; F1 in the game changes it), borders for your own border pictures, and your Xbox Live identity if you added one.'},
             {'id': 'open-logs', 'label': 'Open the logs folder', 'open': 'logs',
              'help': 'One log per run and per map change, the last five kept. Attach the newest to a problem report.'},
         ],
@@ -120,6 +120,10 @@ def main():
         for name in ('cs2_xbox_recomp.exe', 'cs_import.exe', 'config.exe', 'insignia_setup.exe', 'cs_tu.xbepatch',
                      'SDL3.dll', 'SDL3-LICENSE.txt', 'Vulkan-LICENSES.txt'):
             package.write(args.build / name, name)
+        borders = Path(__file__).resolve().parent.parent / 'borders'
+        for p in sorted(borders.rglob('*')):
+            if p.is_file():
+                package.write(p, 'borders/' + p.relative_to(borders).as_posix())
         package.writestr('recomplauncher.json', text)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     archive.with_suffix('.zip.sha256').write_text(f'{digest}  {archive.name}\n', newline='\n')

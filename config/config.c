@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cs_page.h"
+#include "cs_borders.h"
 #include "cs_ui.h"
 
 static HWND s_main;
@@ -44,10 +45,9 @@ static const char *page_text(CsPage *p, const CsOption *o, int k)
 {
     static char buf[48];
     float a;
-    if (!cs_option_is(o, "widescreen") || !k) return NULL;
+    if (!cs_option_is(o, "widescreen") || o->choice[k].value != 1) return NULL;
     a = cs_settings_wide_aspect(p->set, NULL);
-    if (a <= 0.0f) return "On (this screen is 4:3)";
-    snprintf(buf, sizeof buf, "On (%s)", cs_settings_aspect_name(a));
+    snprintf(buf, sizeof buf, "Your screen (%s)", cs_settings_aspect_name(a));
     return buf;
 }
 static void dirty(void) { s_dirty = 1; s_page.button[B_SAVE] = "Save *"; }
@@ -60,6 +60,7 @@ static void page_act(CsPage *p, const CsOption *o)
     extern void port_live_open(CsPage *p, int in_game);
     if (cs_option_is(o, "xbox-live")) port_live_open(p, 0);
 #endif
+    if (cs_option_is(o, "border-own")) { cs_borders_open(p->status, sizeof p->status); return; }
     if (!cs_option_is(o, "pad-reset")) return;
     cs_settings_defaults(&d);
     memcpy(p->set->pad, d.pad, sizeof d.pad);

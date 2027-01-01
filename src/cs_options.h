@@ -16,7 +16,7 @@ typedef struct {
     unsigned flags;
 } CsOption;
 
-extern const CsOption cs_options[];
+extern CsOption cs_options[];           /* only "border" ever changes: the player's own pictures join its choices (cs_borders.c) */
 extern const int cs_option_count;
 extern const char *const cs_tab_name[];
 #define CS_TAB_KEYS_PAGE 4              /* the keyboard's page: cs_keys.c's actions, not options */

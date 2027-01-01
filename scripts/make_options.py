@@ -24,6 +24,8 @@ def load():
             continue
         if o['choices'] == 'button':
             o['help'] = BUTTON_HELP
+        if o['id'] == 'border':           # settings.ini has their names; the files are in borders/
+            o['choices'] = [c if len(c) > 2 else c + [c[0]] for c in o['choices']]
         o['choices'] = [[c[0], c[1], str(c[2] if len(c) > 2 else c[1])]
                         for c in {'toggle': TOGGLE, 'button': BUTTON}.get(o['choices'], o['choices'])
                         ] if isinstance(o['choices'], str) else [[c[0], c[1], str(c[2] if len(c) > 2 else c[1])] for c in o['choices']]
@@ -52,7 +54,7 @@ def header(table):
             o.get('column', 1) - 1, f'L{lists[key]}' if o['choices'] else 'NULL',
             f"offsetof(CsSettings, {o['field']})" if 'field' in o else '0', len(o['choices']), o.get('default', 0),
             o.get('default_android', o.get('default', 0)), ' | '.join(flags) or '0'))
-    out += ['const CsOption cs_options[] = {'] + rows + ['};', 'const int cs_option_count = (int)(sizeof cs_options / sizeof cs_options[0]);', '']
+    out += ['CsOption cs_options[] = {'] + rows + ['};', 'const int cs_option_count = (int)(sizeof cs_options / sizeof cs_options[0]);', '']
     return '\n'.join(out)
 
 

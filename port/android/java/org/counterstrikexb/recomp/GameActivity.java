@@ -138,6 +138,15 @@ public class GameActivity extends SDLActivity {
         return "";
     }
 
+    /* The file name of what the player picked (a border, android.c), or "". */
+    String nameOf(String uri) {
+        try (android.database.Cursor c = getContentResolver().query(android.net.Uri.parse(uri),
+                new String[] { android.provider.OpenableColumns.DISPLAY_NAME }, null, null, null)) {
+            if (c != null && c.moveToFirst() && c.getString(0) != null) return c.getString(0);
+        } catch (RuntimeException e) { android.util.Log.w("counterstrikexb", "the picture's name: " + e); }
+        return "";
+    }
+
     /* Something the player has to know when nothing can be drawn. */
     void say(final String text) {
         runOnUiThread(new Runnable() { public void run() {

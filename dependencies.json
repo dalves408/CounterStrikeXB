@@ -1,7 +1,7 @@
 {
     "xboxrecomp":  {
                        "url":  "https://github.com/sp00nznet/xboxrecomp.git",
-                       "commit":  "df2ae7fb6224755237ec6dfce8aeab5ec5649f35",
+                       "commit":  "0063206566a1235f7303d9e0b3e09014cd5e9c6d",
                        "base_commit":  "343b6d8901723b37ce568b2418c5df4e1fe1d223",
                        "tag":  "v0.17.0",
                        "local_patches":  [
@@ -68,7 +68,8 @@
                                              "patches/xboxrecomp/0061-input-apu-a-gyro-hook-a-rumble-switch-and-the-sound-.patch",
                                              "patches/xboxrecomp/0062-apu-recomp-a-straight-3D-sound-filter-registers-at-n.patch",
                                              "patches/xboxrecomp/0063-gpu-apu-recomp-whole-runs-of-indices-and-vertices-at.patch",
-                                             "patches/xboxrecomp/0064-usb-gpu-interrupt-registers-safe-between-threads-the.patch"
+                                             "patches/xboxrecomp/0064-usb-gpu-interrupt-registers-safe-between-threads-the.patch",
+                                             "patches/xboxrecomp/0065-kernel-apu-the-heap-search-skips-empty-slots-so-soun.patch"
                                          ],
                        "patch_identity":  "CounterStrikeXB2 \u003ccs2@local\u003e 2026-11-11T06:00:00-08:00",
                        "path":  "tools/xboxrecomp",

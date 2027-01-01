@@ -39,6 +39,7 @@
 
 #include "cs_frame.h"
 #include "cs_settings.h"
+#include "cs_borders.h"
 
 #define WM_FB_TOGGLE_FULLSCREEN (WM_APP + 0x46)   /* the toolkit's (fb_present.c) */
 #define WM_FRAME_CHAIN_DONE     (WM_APP + 0x47)
@@ -67,6 +68,7 @@ static void frame_reshape(HWND h)
     CsSettings set;
     RECT c, r;
     cs_settings_load(&set);
+    g_cs_settings = set;                   /* this process only draws "Loading..." */
     if (set.widescreen == s_wide) return;
     s_wide = set.widescreen;
     if (s_full || IsZoomed(h) || IsIconic(h) || !GetClientRect(h, &c) || c.bottom <= 0) return;
@@ -127,6 +129,22 @@ static void paint(HWND h)
     HDC dc = BeginPaint(h, &ps);
     GetClientRect(h, &c);
     FillRect(dc, &c, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    if (!game_window() && !g_cs_settings.stretch) {        /* the border stays (cs_borders.h) */
+        float a = cs_settings_wide_aspect(&g_cs_settings, h);
+        CsBorderPiece p[CS_BORDER_PIECES];
+        unsigned v;
+        int w = c.right, t = c.bottom, n;
+        if (a <= 0.0f) a = 4.0f / 3.0f;
+        if (w > t * a) w = (int)(t * a + 0.5f); else t = (int)(w / a + 0.5f);
+        n = cs_border_pieces(c.right, c.bottom, (c.right - w) / 2, (c.bottom - t) / 2, w, t, p, &v);
+        while (n-- > 0) {
+            BITMAPINFO bi;
+            memset(&bi, 0, sizeof bi);
+            bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = p[n].w; bi.bmiHeader.biHeight = -p[n].h;
+            bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+            SetDIBitsToDevice(dc, p[n].x, p[n].y, (DWORD)p[n].w, (DWORD)p[n].h, 0, 0, 0, (UINT)p[n].h, p[n].px, &bi, DIB_RGB_COLORS);
+        }
+    }
     if (!game_window()) {          /* between two copies of the game: a map is loading */
         int px = c.bottom / 24 < 14 ? 14 : c.bottom / 24;
         HFONT f = CreateFontA(-px, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
@@ -320,6 +338,7 @@ int cs_frame_main(int *exit_code)
         work.left = work.top = 0; work.right = 1920; work.bottom = 1080;
     }
     cs_settings_load(&set);
+    g_cs_settings = set;
     s_wide = set.widescreen;
     for (scale = 2;; scale--) {
         r.left = r.top = 0; r.right = frame_width(480 * scale, &set, NULL); r.bottom = 480 * scale;
