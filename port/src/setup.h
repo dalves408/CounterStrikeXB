@@ -6,7 +6,7 @@ int  port_setup_headless(int argc, char **argv);        /* --install <folder> [.
 
 typedef void (*setup_say)(double done, const char *what);
 int  setup_stopped(void);
-const char *texpack_install(const char *base, const char *beside, setup_say say, double lo, double hi);
+const char *texpack_install(const char *base, const char *beside, const char *down, setup_say say, double lo, double hi);
 int  texpack_installed(const char *base);
 int  steam_add(const char *program, const char *icon);   /* how many accounts' libraries it is in now */
 int  steam_here(void);

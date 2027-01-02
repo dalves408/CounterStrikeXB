@@ -74,6 +74,8 @@ typedef struct {
     int crouch_toggle, vibration;                                   /* 0/1 */
     int gyro, gyro_sens, gyro_inv_x, gyro_inv_y;
     int pad[12];      /* cs_pad.c: the pad button (0 A .. 11 START) each action has */
+    int button_icons; /* whose buttons the game shows: PROMPT_... of cs_prompt_art.h, 0 by the device in use */
+    int language;     /* CS_LANG_... of cs_lang.h */
     int touch, touch_size, touch_opacity, touch_look, touch_tap, touch_duck, touch_stick;     /* port/src/touch.c */
 } CsSettings;
 #define CS_PAD_ACTIONS 12
@@ -103,6 +105,11 @@ void cs_settings_mark_seen(void);
 int cs_data_dir(char *out, unsigned n);
 /* <that folder>\<name>; makes the folder when `make_dir`. */
 int cs_settings_path(const char *name, char *out, unsigned n, int make_dir);
+/* The player's own console's hard-drive key, 32 hex digits, in hdd_key.ini: a file of its own, because settings.ini is
+ * copied with the saves (RecompLauncher's backups and cloud saves) and sent with problem reports. One still in
+ * settings.ini (up to 1.0.7) is moved. put: NULL removes it. */
+int cs_hdd_key_get(char *out, unsigned n);
+int cs_hdd_key_put(const char *key);
 /* The index of `v` in a choice list, or of the nearest. */
 int cs_settings_index(const int *list, int n, int v);
 

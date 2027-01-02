@@ -93,6 +93,7 @@ set(GAME_SOURCES
     src/cs_overlay.c
     src/cs_page.c
     src/cs_options.c
+    src/cs_lang.c
     src/cs_borders.c
     src/cs_border_draw.c
     src/cs_pad.c
@@ -106,6 +107,8 @@ set(GAME_SOURCES
     src/cs_bot.c
     src/cs_wide.c
     src/cs_wide_art.c
+    src/cs_prompt.c
+    src/cs_prompt_art.c
     src/cs_voice.c
     installer/tu_apply.c
     resources/cs.rc
@@ -156,7 +159,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 # gets another name, which no installer looks for.
 option(CS_TEST_BOT "Test build with the bot" OFF)
 if(CS_TEST_BOT)
-    set_property(SOURCE src/cs_bot.c src/recomp_manual.c src/cs_overlay.c src/cs_render.c src/cs_vk.c src/cs_d3d11.c src/cs_diag.c APPEND PROPERTY COMPILE_DEFINITIONS CS_TEST_BOT)
+    set_property(SOURCE src/cs_bot.c src/cs_mouse.c src/recomp_manual.c src/cs_overlay.c src/cs_render.c src/cs_vk.c src/cs_d3d11.c src/cs_diag.c APPEND PROPERTY COMPILE_DEFINITIONS CS_TEST_BOT)
     set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME cs2_bot_test)
 endif()
 # The licences of what the Vulkan renderer builds in, beside the game (the installer ships them).
@@ -206,6 +209,7 @@ add_executable(config WIN32
     src/cs_ui.c
     src/cs_page.c
     src/cs_options.c
+    src/cs_lang.c
     src/cs_borders.c
     src/cs_border_draw.c
     ${XBOXRECOMP_DIR}/src/input/input_map.c
@@ -228,13 +232,20 @@ add_executable(insignia_setup WIN32
     src/cs_settings.c
     src/cs_ui.c
     src/cs_options.c
+    src/cs_lang.c
     src/cs_borders.c
 )
 target_include_directories(insignia_setup PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(insignia_setup PRIVATE comctl32 comdlg32 shell32 user32 advapi32 gdi32)
 
-add_executable(cs_import installer/cs_import.c installer/tu_apply.c)
-target_include_directories(cs_import PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/installer)
+# The texture pack's download and unpacking (LZMA SDK, public domain) are the Linux port's.
+set(CS_LZMA ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lzma)
+add_library(lzma7z STATIC ${CS_LZMA}/7zAlloc.c ${CS_LZMA}/7zArcIn.c ${CS_LZMA}/7zBuf.c ${CS_LZMA}/7zCrc.c ${CS_LZMA}/7zCrcOpt.c
+    ${CS_LZMA}/7zDec.c ${CS_LZMA}/7zFile.c ${CS_LZMA}/7zStream.c ${CS_LZMA}/Bcj2.c ${CS_LZMA}/Bra.c ${CS_LZMA}/Bra86.c
+    ${CS_LZMA}/BraIA64.c ${CS_LZMA}/CpuArch.c ${CS_LZMA}/Delta.c ${CS_LZMA}/Lzma2Dec.c ${CS_LZMA}/LzmaDec.c)
+add_executable(cs_import installer/cs_import.c installer/tu_apply.c port/src/texpack.c)
+target_include_directories(cs_import PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/installer ${CMAKE_CURRENT_SOURCE_DIR}/port/src ${CS_LZMA})
+target_link_libraries(cs_import PRIVATE lzma7z)
 target_link_libraries(cs_import PRIVATE bcrypt shell32 cabinet)
 target_compile_definitions(cs_import PRIVATE UNICODE _UNICODE)
 

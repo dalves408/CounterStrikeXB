@@ -48,6 +48,7 @@ int cs_vk_win_shows(void);
 #include "vk/vk_host.h"
 #include "vk/vk_output.h"
 #include "cs_gpu.h"
+#include "cs_prompt.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 #define LOG(...) fprintf(stderr, "[CS-VK] " __VA_ARGS__)
@@ -72,7 +73,8 @@ typedef struct {
     uint64_t hash, sig;
     int pack_req;                               /* a hi-res replacement on its way (cs_pack_request) */
     size_t pack_bytes;                          /* im is a replacement, of this size */
-    VkrImage *im;
+    int prompt; unsigned prompt_gen;            /* a picture with buttons on it (cs_prompt_art.c); alt: with those of the device in use */
+    VkrImage *im, *alt;
 } TexEnt;
 #define PACK_BUDGET ((size_t)384u << 20)
 typedef struct { float sw, sh, tw, th; uint32_t textured, afunc; float aref; uint32_t opaque, dbg, pad[3]; } Cb;
@@ -448,7 +450,7 @@ static int tex_fill(VkrImage *im, const Nv2aTexture *t, const uint8_t *src, int 
     return 1;
 }
 
-static void tex_drop(TexEnt *e) { s_pack_total -= e->pack_bytes; vkr_image_release(e->im); memset(e, 0, sizeof *e); }
+static void tex_drop(TexEnt *e) { s_pack_total -= e->pack_bytes; vkr_image_release(e->im); if (e->alt) vkr_image_release(e->alt); memset(e, 0, sizeof *e); }
 
 /* The hi-res replacement, once it has been read: two a frame at most, a big one is some 5 MB to hand over. */
 static VkrImage *pack_poll(TexEnt *e, int *mips)
@@ -478,6 +480,40 @@ static VkrImage *pack_poll(TexEnt *e, int *mips)
     }
     *mips = e->pack_bytes != 0;
     return e->im;
+}
+
+/* The texture to draw with: one with buttons on it as the device in use has them. */
+static VkrImage *tex_show(TexEnt *e, const Nv2aTexture *t, int *mips)
+{
+    static uint32_t frame = ~0u; static unsigned gen;
+    if (!e->prompt) return pack_poll(e, mips);
+    if (frame != s_frame) { frame = s_frame; gen = cs_prompt_frame(); }
+    if (e->prompt_gen != gen) {
+        size_t k, np = (size_t)t->width * t->height;
+        uint32_t *argb = malloc(np * 4);
+        PromptImage p;
+        e->prompt_gen = gen;
+        if (e->alt) { vkr_image_release(e->alt); e->alt = NULL; }
+        if (argb && nv2a_backend_decode_texture(t, argb)) {
+            if (opaque_fmt(t->color)) for (k = 0; k < np; k++) argb[k] |= 0xFF000000u;
+            if (cs_prompt_make(e->prompt, argb, &p)) {
+                unsigned w = p.w, h = p.h, n = 1, i;
+                while ((w | h) >> n) n++;
+                if ((e->alt = vkr_image_create(w, h, n, 1, VK_FORMAT_B8G8R8A8_UNORM, VKR_IMG_SAMPLED, 1)) != NULL)
+                    for (i = 0; i < n && p.px; i++) {
+                        uint32_t *next;
+                        vkr_image_upload(e->alt, i, 0, 0, 0, w, h, p.px, w * 4);
+                        next = cs_prompt_half(p.px, &w, &h);
+                        free(p.px); p.px = next;
+                    }
+                free(p.px);
+            }
+        }
+        free(argb);
+    }
+    if (!e->alt) return pack_poll(e, mips);
+    *mips = 1;
+    return e->alt;
 }
 
 static VkrImage *get_tex(const Nv2aTexture *t, int *opaque, int *mips)
@@ -515,18 +551,18 @@ static VkrImage *get_tex(const Nv2aTexture *t, int *opaque, int *mips)
         }
         if (e) idx[h] = (int16_t)(e - s_tx);
     }
-    if (e) { e->used = s_frame; if (e->verified == s_frame + 1) return pack_poll(e, mips); }
+    if (e) { e->used = s_frame; if (e->verified == s_frame + 1) return tex_show(e, t, mips); }
     sig = sample_sig(mem + t->offset, n);
     if (e && e->sig == sig) {
         /* Up to 32 KB sig is all of it. A larger one that has been the same for a second is compared whole every eighth
          * frame, and by its samples in between: reading every picture in view in full every frame is what a phone feels. */
-        if (n <= 32768 || (e->still >= 60 && s_frame - e->whole < 8)) { e->verified = s_frame + 1; return pack_poll(e, mips); }
+        if (n <= 32768 || (e->still >= 60 && s_frame - e->whole < 8)) { e->verified = s_frame + 1; return tex_show(e, t, mips); }
         if (hash_bytes(mem + t->offset, n) == e->hash) {
             if (e->still < 60) e->still++;
             if (e->still == 59) e->whole = s_frame - (uint32_t)((e - s_tx) & 7);     /* so that they do not all come due together */
             else e->whole = s_frame;
             e->verified = s_frame + 1;
-            return pack_poll(e, mips);
+            return tex_show(e, t, mips);
         }
     }
     if (e && e->pack_bytes) { free_i = (int)(e - s_tx); tex_drop(e); e = NULL; }       /* new contents: back to a picture of its own */
@@ -551,7 +587,8 @@ static VkrImage *get_tex(const Nv2aTexture *t, int *opaque, int *mips)
     if (!tex_fill(e->im, t, mem + t->offset, want)) { tex_drop(e); return s_white; }
     e->hash = hash_bytes(mem + t->offset, n); e->sig = sig; e->verified = s_frame + 1; e->used = s_frame; e->whole = e->still = 0;
     st_decodes++;
-    return pack_poll(e, mips);
+    e->prompt = cs_prompt_art_find(t->color, t->width, t->height, mem + t->offset, n); e->prompt_gen = 0;
+    return tex_show(e, t, mips);
 }
 
 /* ---- shaders ---- */
@@ -1096,8 +1133,8 @@ static VkrImage *gamma_lut(void)
     return im;
 }
 
-/* Where the picture goes in a window of W x H; with Stretch, all of it. Then the part that is the game: a movie is 4:3 in
- * the middle of a wide picture, like a menu picture cs_wide_art.c does not know, and the border (cs_borders.h) covers the rest. */
+/* Where the picture goes in a window of W x H; with Stretch, all of it. Then the part that is the game: a menu picture
+ * cs_wide_art.c does not know is 4:3 in the middle of a wide one, and the border (cs_borders.h) covers the rest; beside a film black goes on. */
 static void picture_rect(const Rt *rt, float W, float H, float *x, float *y, float *w, float *h)
 {
     float fw = rt ? (float)rt->tw : 480.0f * cs_wide_aspect(), fh = rt ? (float)rt->th : 480.0f;
@@ -1110,7 +1147,7 @@ static int border(const Rt *rt, int movie, float W, float H, CsBorderPiece *p, u
 {
     float x, y, w, h;
     picture_rect(rt, W, H, &x, &y, &w, &h);
-    if ((movie ? !rt || rt->wide : rt && rt->wide && rt->plain && rt->plain + 2 >= s_frame) && s_wide_k > 1.0f && !g_cs_settings.stretch) {
+    if (!movie && rt && rt->wide && rt->plain && rt->plain + 2 >= s_frame && s_wide_k > 1.0f && !g_cs_settings.stretch) {
         w = floorf(w / s_wide_k + 0.5f);
         x = floorf((W - w) * 0.5f);
     }
@@ -1141,9 +1178,15 @@ static void present_frame(uint32_t fb_va)
         for (k = 0; k < 640u * 480u; k++) ov[k] = key;
         if ((movie = xbox_FramebufferComposeOverlay(ov)) != 0) {
             for (k = 0; k < 640u * 480u; k++) ov[k] = ov[k] == key ? 0u : ov[k] | 0xFF000000u;
-            if (!ov_im) ov_im = vkr_image_create(640, 480, 1, 1, VK_FORMAT_B8G8R8A8_UNORM, VKR_IMG_SAMPLED, 1);
-            if (ov_im) vkr_image_upload(ov_im, 0, 0, 0, 0, 640, 480, ov, 640 * 4); else movie = 0;
-        }
+            {
+                int fw = 640, fh = 480;
+                const uint32_t *film = (!rt || rt->wide) && !g_cs_settings.stretch ? cs_wide_film(ov, s_wide_k, &fw, &fh) : NULL;
+                if (film) movie = 2; else { film = ov; fw = 640; fh = 480; movie = 1; }        /* 2: over all of a wide picture */
+                if (ov_im && (ov_im->w != (uint32_t)fw || ov_im->h != (uint32_t)fh)) { vkr_image_release(ov_im); ov_im = NULL; }
+                if (!ov_im) ov_im = vkr_image_create((uint32_t)fw, (uint32_t)fh, 1, 1, VK_FORMAT_B8G8R8A8_UNORM, VKR_IMG_SAMPLED, 1);
+                if (ov_im) vkr_image_upload(ov_im, 0, 0, 0, 0, (uint32_t)fw, (uint32_t)fh, film, (uint32_t)fw * 4); else movie = 0;
+            }
+        } else cs_wide_film(NULL, 1.0f, NULL, NULL);
     }
     if (rt && rt->wide && movie) { targets(rt, NULL); wide_bars(rt, 2); rt->unresolved = 1; }     /* the credits play over a menu */
     if (rt) { rt_resolve(rt); give_back(); lut = gamma_lut(); }
@@ -1169,7 +1212,7 @@ static void present_frame(uint32_t fb_va)
         if (rt) { s_lut = lut; quad(rt->tex, x, y, w, h, W, H, 0); s_lut = NULL; }
         else quad(s_white, 0, 0, W, H, W, H, 3);         /* the clear alone would need another way to write to a window */
         if (movie) {
-            float mw = (!rt || rt->wide) && !g_cs_settings.stretch ? w / s_wide_k : w;     /* 4:3 in the middle of a wide picture */
+            float mw = movie != 2 && (!rt || rt->wide) && !g_cs_settings.stretch ? w / s_wide_k : w;     /* 4:3 in the middle of a wide picture */
             quad(ov_im, x + (w - mw) * 0.5f, y, mw, h, W, H, 1);
         }
         if (win_w == (int)out->w && win_h == (int)out->h)           /* made for the window as it is */

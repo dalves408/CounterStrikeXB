@@ -1,6 +1,6 @@
 # CounterStrikeXB
 
-[![Get it on RecompLauncher](https://recomplauncher.com/assets/press/launcher/badge-dark.svg)](https://recomplauncher.com/game/counterstrikexb)
+<a href="https://recomplauncher.com/game/counterstrikexb"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 [![Join the Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/3PEbG27wYU)
 
 A static recompilation of the original Xbox **Counter-Strike** (2003) into native programs for Windows, Linux (the
@@ -29,10 +29,14 @@ renderer (or Direct3D 11) drawing it at up to 5x the original resolution (4K).
 - **Settings that apply as you play:** F1 in the game (keyboard, mouse, pad or touch), a settings program, or
   RecompLauncher: the same ones on every system, drawn in the look of the game's manual.
 - **Touch controls** on phones, tablets and the Steam Deck's screen, with a layout you can edit: move, resize, remove and
-  add every control, for playing and for the menus.
+  add every control, for playing and for the menus. A gear on the screen opens the settings; with a controller connected, a
+  touch shows it.
 - **Controller, keyboard and mouse:** Xbox, PlayStation 4/5, Switch Pro and other pads through
   SDL3, with rumble, found by themselves; the PC game's keys by default; every key and every pad button remappable in
   the game; mouse aim, and gyro aim on controllers, handhelds and phones that have one.
+- **The buttons you have:** the game's menus show the buttons and the outline of the controller in your hands (Xbox,
+  PlayStation, Switch) or your keyboard's keys, and change when you pick up another.
+- **Five languages:** English, French, Italian, Spanish and Korean, for the game and its settings.
 - **Voice chat** in system link and Xbox Live matches with your PC's microphone, as with the Xbox Live Communicator:
   always on or push to talk, and off until you turn it on.
 - **Logs and problem reports** that RecompLauncher and `config.exe` can attach to a report.
@@ -59,13 +63,15 @@ renderer (or Direct3D 11) drawing it at up to 5x the original resolution (4K).
   saves stay. The game needs a graphics driver with Vulkan 1.1. Without a window:
   `./CounterStrikeXB-<version>-x86_64.AppImage --install <folder> --iso <image or folder>`; `--help` lists the rest.
 - **Android:** install the APK and start it. It asks for your disc image (`.iso`/`.xiso`) and copies the game files out of
-  it once. The settings are the F1 button at the top of the screen, or Back. A controller works too. The phone needs
+  it once. The settings are the gear at the top of the screen, or Back. A controller works too: a touch then shows the gear
+  by itself for a few seconds, and a second touch the other controls. The phone needs
   Vulkan 1.0.3 and about 2 GB of free space.
   With an SD card in the device you can have them on it instead (about 2 GB): press **SD card** before you choose the file.
   Later, F1, Display, **Move the game files** takes them to the card or back. Your saves and settings always stay on the
   device. Without its card the game says so and waits for it.
 - **RecompLauncher** (Windows and Linux): it installs the release, asks for the disc, checks it against Redump, prepares it
-  and starts the game. Its Big Picture mode always starts the game fullscreen.
+  and starts the game. Its setup screen has a tick for the hi-res textures (2.9 GB to download), its Big Picture mode always
+  starts the game fullscreen, and the button icons start as those of the controller it sees.
 
 **Where your things are:** settings, key map, saves, Xbox Live identity and logs are in `%LOCALAPPDATA%\CounterStrikeXB` on
 Windows (or in `data` beside the game, when you put an empty `portable.txt` there), in the `CounterStrikeXB` folder beside
@@ -115,8 +121,17 @@ Xbox places (Cross = A, Circle = B, Square = X, Triangle = Y, Options = START, S
 L1/R1 = White/Black) and rumble. Each takes the first free controller port. If Steam Input or DS4Windows also turns
 your pad into an Xbox one, the game notices (its presses show up on that Xbox pad too) and uses it once, as the Xbox
 pad with your Steam or DS4Windows layout. **Controllers** in the settings is Auto by default; All (no check)
-is there too (`[input] other_controllers` 1 or 2 in `settings.ini`), applied at the next start. The **Buttons** tab puts
+is there too (`[input] other_controllers` 1 or 2 in `settings.ini`), applied at the next start. A controller plays only while the game is the program in front; `[input]
+background_controllers=1` in `settings.ini` lets it play in the background too. The **Buttons** tab puts
 each action on the button you want while you play; in the menus the buttons stay as on the Xbox.
+
+**Button icons** (Input tab) is Auto by default: the button pictures in the game's menus and messages, and the controller on
+its layout screens, follow the device you last used: Xbox 360, Xbox One and Series, PlayStation 4 and 5, Switch Pro,
+Joy-Con, or the keyboard, which shows the key that does it in your key settings. Pick one to keep it, or Xbox (original) for the
+console's own pictures. Switch buttons go by their place: the lower one, B, is the Xbox's A.
+
+**Language** (General tab): English, French, Italian, Spanish or Korean, the languages on the disc. The settings change at
+once, the game itself at its next start. Setup is in English.
 
 **Gyro aim** (Input tab, off by default) turns the view as you tilt a PlayStation 4 or 5, Switch or Steam Deck controller,
 or the phone. With mouse aim on it is exact; without, it works as the right stick, on Xbox Live too.
@@ -134,7 +149,8 @@ mouse aim is on the pointer stays hidden in the middle of the picture; F9 frees 
 one: 3:2, 16:10, 5:3, 16:9, 2:1 or 21:9. Wider than 4:3 is true widescreen: it shows more of the world at the sides,
 keeping the vertical view. The HUD keeps its shape (the radar at the left edge, the
 bottom row with its 4:3 spacing). The title, the menus and the loading screens keep their shape too and carry on to the
-screen's edges, made from the game's own pictures (`src/cs_wide_art.c`); only the movies (intro, credits) stay 4:3. The
+screen's edges, made from the game's own pictures (`src/cs_wide_art.c`); the movies fill the width too,
+but for those on black (the Valve logo, the credits), where black goes on at the sides. The
 window opens in that shape too.
 
 **Borders** fill what would be black beside the game, or above and below it. Eight come with the game. For your own, put a
@@ -181,10 +197,12 @@ these as you play, saving them as you go:
 | Anisotropic filtering | off, 2x to 16x |
 | Hi-res textures | on / off (when the pack is installed) |
 | Mouse aim, Sensitivity, Invert | see above |
+| Language | English (default), French, Italian, Spanish, Korean |
 | Volume | 0% to 100% |
 | Microphone, its volume, automatic level, noise reduction | Off (default), Always on, Push to talk |
 | Crouch | hold (default) or toggle |
 | Controllers, Vibration | Auto (default) or All; on / off |
+| Button icons | Auto (default), Keyboard, Xbox (original), Xbox 360, Xbox One / Series, PlayStation 4, PlayStation 5, Switch Pro, Joy-Con |
 | Gyro aim, Gyro sensitivity, Invert | see above |
 | Buttons, Keys, Touch | see above |
 
@@ -354,6 +372,7 @@ checks every file. `python scripts\index_texture_pack.py <asset-root>` builds a 
   the F1/Esc menus, relaunch handling, the downloadable maps, Xbox Live account recovery, logs.
 - `src/cs_options.json` - every setting, for the menus, the settings program and RecompLauncher
   (`python scripts\make_options.py` after a change).
+- `lang/ui_strings.json` - the settings' texts in every language (`python scripts\make_lang_table.py` after a change).
 - `borders/` - the border pictures (drawn by `scripts/make_borders.py`) and how to make your own
 - `config/` - `config.exe`, the settings and controls program.
 - `port/` - Linux and Android: the window, touch controls, Setup (`port/src/setup.c`), and the packages

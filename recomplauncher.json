@@ -1,0 +1,1170 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Counter-Strike",
+  "repo": "dalves408/CounterStrikeXB",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Your Counter-Strike Xbox disc image (the USA release), or the folder with its files (the one that holds default.xbe).",
+      "help": "A full Redump image or a trimmed XISO. The title update is made from it.",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "xiso"
+          ]
+        },
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "file": "default.xbe",
+        "xdvdfs": "default.xbe"
+      },
+      "dumps": [
+        {
+          "name": "Counter-Strike",
+          "size": 7825162240,
+          "crc32": "275fb9f8"
+        }
+      ]
+    }
+  ],
+  "start": {
+    "program": [
+      "cs2_xbox_recomp.exe",
+      "CounterStrikeXB-x86_64.AppImage"
+    ],
+    "opens": "game"
+  },
+  "prepare": {
+    "program": [
+      "cs_import.exe",
+      "CounterStrikeXB-x86_64.AppImage"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}",
+      "--out={install}/game_files"
+    ],
+    "done": [
+      "{install}/game_files/default.xbe"
+    ],
+    "keeps_copy": true,
+    "options": [
+      {
+        "id": "hd_textures",
+        "label": "Hi-res textures",
+        "note": "2.9 GB to download, 6.3 GB on the drive (9.3 GB while they are put in). F1 in the game turns them off and on.",
+        "default": false,
+        "args": [
+          "--fetch-hd-textures"
+        ]
+      }
+    ],
+    "label": "Game files from your disc, with the title update"
+  },
+  "config": [
+    {
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/settings.ini"
+        }
+      ],
+      "new": {
+        "display/resolution_scale": "1",
+        "display/fullscreen": "1",
+        "display/widescreen": "0",
+        "display/border": "Blueprint",
+        "display/stretch": "0",
+        "display/vsync": "0",
+        "display/frame_rate": "60",
+        "display/show_fps": "0",
+        "display/renderer": "vulkan",
+        "display/msaa": "1",
+        "display/lighter_drawing": "0",
+        "display/anisotropy": "1",
+        "display/hires_textures": "1",
+        "display/language": "en",
+        "audio/volume": "100",
+        "input/voice_chat": "0",
+        "audio/mic_volume": "100",
+        "audio/mic_auto": "1",
+        "audio/mic_noise": "2",
+        "input/mouse_aim": "0",
+        "input/mouse_sensitivity": "100",
+        "input/mouse_invert": "0",
+        "input/crouch_toggle": "0",
+        "input/other_controllers": "1",
+        "input/button_icons": "auto",
+        "input/vibration": "1",
+        "input/gyro_aim": "0",
+        "input/gyro_sensitivity": "100"
+      }
+    }
+  ],
+  "settings": [
+    {
+      "id": "scale",
+      "label": "Render scale",
+      "group": "Display",
+      "help": "How sharp the game is drawn: pick your screen. 1x is the Xbox's own 640x480; higher needs a faster graphics card.",
+      "choices": [
+        {
+          "label": "1x (480p)",
+          "set": {
+            "display/resolution_scale": "1"
+          }
+        },
+        {
+          "label": "2x (1080p)",
+          "set": {
+            "display/resolution_scale": "2"
+          }
+        },
+        {
+          "label": "3x (1440p)",
+          "set": {
+            "display/resolution_scale": "3"
+          }
+        },
+        {
+          "label": "4x (4K, lighter)",
+          "set": {
+            "display/resolution_scale": "4"
+          }
+        },
+        {
+          "label": "4.5x (4K)",
+          "set": {
+            "display/resolution_scale": "4.5"
+          }
+        },
+        {
+          "label": "5x (4K, sharpest)",
+          "set": {
+            "display/resolution_scale": "5"
+          }
+        }
+      ],
+      "defaults": {
+        "display/resolution_scale": "1"
+      }
+    },
+    {
+      "id": "fullscreen",
+      "label": "Fullscreen",
+      "group": "Display",
+      "help": "Big Picture mode always starts fullscreen. F11 or Alt+Enter switch in the game.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "display/fullscreen": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "display/fullscreen": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "display/fullscreen": "1"
+      }
+    },
+    {
+      "id": "widescreen",
+      "label": "Picture shape",
+      "group": "Display",
+      "help": "Wider than 4:3 shows more of the world at the sides. Xbox Live stays closed until this is 4:3.",
+      "choices": [
+        {
+          "label": "4:3 (Xbox)",
+          "set": {
+            "display/widescreen": "0"
+          }
+        },
+        {
+          "label": "Your screen",
+          "set": {
+            "display/widescreen": "1"
+          }
+        },
+        {
+          "label": "3:2",
+          "set": {
+            "display/widescreen": "3:2"
+          }
+        },
+        {
+          "label": "16:10",
+          "set": {
+            "display/widescreen": "16:10"
+          }
+        },
+        {
+          "label": "5:3",
+          "set": {
+            "display/widescreen": "5:3"
+          }
+        },
+        {
+          "label": "16:9",
+          "set": {
+            "display/widescreen": "16:9"
+          }
+        },
+        {
+          "label": "2:1",
+          "set": {
+            "display/widescreen": "2:1"
+          }
+        },
+        {
+          "label": "21:9",
+          "set": {
+            "display/widescreen": "21:9"
+          }
+        }
+      ],
+      "defaults": {
+        "display/widescreen": "0"
+      }
+    },
+    {
+      "id": "border",
+      "label": "Border",
+      "group": "Display",
+      "help": "A picture where the screen would be black beside the game. Your own can join these.",
+      "choices": [
+        {
+          "label": "Off (black)",
+          "set": {
+            "display/border": "off"
+          }
+        },
+        {
+          "label": "Blueprint",
+          "set": {
+            "display/border": "Blueprint"
+          }
+        },
+        {
+          "label": "Radar",
+          "set": {
+            "display/border": "Radar"
+          }
+        },
+        {
+          "label": "Desert",
+          "set": {
+            "display/border": "Desert"
+          }
+        },
+        {
+          "label": "Crates",
+          "set": {
+            "display/border": "Crates"
+          }
+        },
+        {
+          "label": "Steel",
+          "set": {
+            "display/border": "Steel"
+          }
+        },
+        {
+          "label": "Camouflage",
+          "set": {
+            "display/border": "Camouflage"
+          }
+        },
+        {
+          "label": "Hazard",
+          "set": {
+            "display/border": "Hazard"
+          }
+        },
+        {
+          "label": "Midnight",
+          "set": {
+            "display/border": "Midnight"
+          }
+        }
+      ],
+      "defaults": {
+        "display/border": "Blueprint"
+      }
+    },
+    {
+      "id": "stretch",
+      "label": "Stretch image",
+      "group": "Display",
+      "help": "Fills the window instead of keeping the picture's shape.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "display/stretch": "0"
+          }
+        },
+        {
+          "label": "On (fill the window)",
+          "set": {
+            "display/stretch": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "display/stretch": "0"
+      }
+    },
+    {
+      "id": "vsync",
+      "label": "VSync",
+      "group": "Display",
+      "help": "No tearing, at the cost of a little input delay.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "display/vsync": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "display/vsync": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "display/vsync": "0"
+      }
+    },
+    {
+      "id": "frame-rate",
+      "label": "Frame rate cap",
+      "group": "Display",
+      "help": "72 is the game's own limit, offered on 144 Hz or FreeSync/G-Sync monitors; elsewhere 60 is the smooth choice.",
+      "choices": [
+        {
+          "label": "30",
+          "set": {
+            "display/frame_rate": "30"
+          }
+        },
+        {
+          "label": "60",
+          "set": {
+            "display/frame_rate": "60"
+          }
+        },
+        {
+          "label": "72",
+          "set": {
+            "display/frame_rate": "72"
+          }
+        }
+      ],
+      "defaults": {
+        "display/frame_rate": "60"
+      }
+    },
+    {
+      "id": "show-fps",
+      "label": "Show FPS",
+      "group": "Display",
+      "help": "Shows the pictures drawn each second, in the top left corner.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "display/show_fps": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "display/show_fps": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "display/show_fps": "0"
+      }
+    },
+    {
+      "id": "renderer",
+      "label": "Drawn with",
+      "group": "Display",
+      "help": "If one gives trouble with your graphics card, try the other. Windows only. Takes effect at the next start.",
+      "choices": [
+        {
+          "label": "Vulkan",
+          "set": {
+            "display/renderer": "vulkan"
+          }
+        },
+        {
+          "label": "Direct3D 11",
+          "set": {
+            "display/renderer": "d3d11"
+          }
+        }
+      ],
+      "defaults": {
+        "display/renderer": "vulkan"
+      }
+    },
+    {
+      "id": "msaa",
+      "label": "Anti-aliasing",
+      "group": "Graphics",
+      "help": "Smooths jagged edges; costs some graphics card time.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "display/msaa": "1"
+          }
+        },
+        {
+          "label": "2x MSAA",
+          "set": {
+            "display/msaa": "2"
+          }
+        },
+        {
+          "label": "4x MSAA",
+          "set": {
+            "display/msaa": "4"
+          }
+        },
+        {
+          "label": "8x MSAA",
+          "set": {
+            "display/msaa": "8"
+          }
+        }
+      ],
+      "defaults": {
+        "display/msaa": "1"
+      }
+    },
+    {
+      "id": "lighter-drawing",
+      "label": "Lighter drawing",
+      "group": "Graphics",
+      "help": "For slow graphics chips: leaves out the Xbox's own edge smoothing, which draws everything at double height. Faster, with rougher edges.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "display/lighter_drawing": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "display/lighter_drawing": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "display/lighter_drawing": "0"
+      }
+    },
+    {
+      "id": "anisotropy",
+      "label": "Anisotropic filter",
+      "group": "Graphics",
+      "help": "Keeps distant floors and walls sharp; costs little.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "display/anisotropy": "1"
+          }
+        },
+        {
+          "label": "2x",
+          "set": {
+            "display/anisotropy": "2"
+          }
+        },
+        {
+          "label": "4x",
+          "set": {
+            "display/anisotropy": "4"
+          }
+        },
+        {
+          "label": "8x",
+          "set": {
+            "display/anisotropy": "8"
+          }
+        },
+        {
+          "label": "16x",
+          "set": {
+            "display/anisotropy": "16"
+          }
+        }
+      ],
+      "defaults": {
+        "display/anisotropy": "1"
+      }
+    },
+    {
+      "id": "hires-textures",
+      "label": "Hi-res textures",
+      "group": "Graphics",
+      "help": "The downloadable texture pack, when it is installed (Setup can install it).",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "display/hires_textures": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "display/hires_textures": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "display/hires_textures": "1"
+      }
+    },
+    {
+      "id": "language",
+      "label": "Language",
+      "group": "Language",
+      "help": "The game's language and this menu's. The game itself changes the next time it starts.",
+      "choices": [
+        {
+          "label": "English",
+          "set": {
+            "display/language": "en"
+          }
+        },
+        {
+          "label": "Fran\u00e7ais",
+          "set": {
+            "display/language": "fr"
+          }
+        },
+        {
+          "label": "Italiano",
+          "set": {
+            "display/language": "it"
+          }
+        },
+        {
+          "label": "Espa\u00f1ol",
+          "set": {
+            "display/language": "es"
+          }
+        },
+        {
+          "label": "\ud55c\uad6d\uc5b4",
+          "set": {
+            "display/language": "ko"
+          }
+        }
+      ],
+      "defaults": {
+        "display/language": "en"
+      }
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "group": "Sound",
+      "help": "All of the game's sound. The game's own Options have the music and voice volumes.",
+      "choices": [
+        {
+          "label": "0%",
+          "set": {
+            "audio/volume": "0"
+          }
+        },
+        {
+          "label": "10%",
+          "set": {
+            "audio/volume": "10"
+          }
+        },
+        {
+          "label": "20%",
+          "set": {
+            "audio/volume": "20"
+          }
+        },
+        {
+          "label": "30%",
+          "set": {
+            "audio/volume": "30"
+          }
+        },
+        {
+          "label": "40%",
+          "set": {
+            "audio/volume": "40"
+          }
+        },
+        {
+          "label": "50%",
+          "set": {
+            "audio/volume": "50"
+          }
+        },
+        {
+          "label": "60%",
+          "set": {
+            "audio/volume": "60"
+          }
+        },
+        {
+          "label": "70%",
+          "set": {
+            "audio/volume": "70"
+          }
+        },
+        {
+          "label": "80%",
+          "set": {
+            "audio/volume": "80"
+          }
+        },
+        {
+          "label": "90%",
+          "set": {
+            "audio/volume": "90"
+          }
+        },
+        {
+          "label": "100%",
+          "set": {
+            "audio/volume": "100"
+          }
+        }
+      ],
+      "defaults": {
+        "audio/volume": "100"
+      }
+    },
+    {
+      "id": "voice",
+      "label": "Microphone",
+      "group": "Voice chat",
+      "help": "In system link and Xbox Live matches. Push to talk uses its key (Keys tab), or TALK on a touch screen. You hear the others either way.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "input/voice_chat": "0"
+          }
+        },
+        {
+          "label": "Always on",
+          "set": {
+            "input/voice_chat": "1"
+          }
+        },
+        {
+          "label": "Push to talk",
+          "set": {
+            "input/voice_chat": "2"
+          }
+        }
+      ],
+      "defaults": {
+        "input/voice_chat": "0"
+      }
+    },
+    {
+      "id": "mic-volume",
+      "label": "Microphone volume",
+      "group": "Voice chat",
+      "help": "How loud the other players hear you.",
+      "choices": [
+        {
+          "label": "25%",
+          "set": {
+            "audio/mic_volume": "25"
+          }
+        },
+        {
+          "label": "50%",
+          "set": {
+            "audio/mic_volume": "50"
+          }
+        },
+        {
+          "label": "75%",
+          "set": {
+            "audio/mic_volume": "75"
+          }
+        },
+        {
+          "label": "100%",
+          "set": {
+            "audio/mic_volume": "100"
+          }
+        },
+        {
+          "label": "150%",
+          "set": {
+            "audio/mic_volume": "150"
+          }
+        },
+        {
+          "label": "200%",
+          "set": {
+            "audio/mic_volume": "200"
+          }
+        }
+      ],
+      "defaults": {
+        "audio/mic_volume": "100"
+      }
+    },
+    {
+      "id": "mic-auto",
+      "label": "Automatic level",
+      "group": "Voice chat",
+      "help": "Brings a quiet or a loud voice to the same level by itself.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "audio/mic_auto": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "audio/mic_auto": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "audio/mic_auto": "1"
+      }
+    },
+    {
+      "id": "mic-noise",
+      "label": "Noise reduction",
+      "group": "Voice chat",
+      "help": "Keeps fans and other background noise out while you are not speaking. High needs a louder voice.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "audio/mic_noise": "0"
+          }
+        },
+        {
+          "label": "Low",
+          "set": {
+            "audio/mic_noise": "1"
+          }
+        },
+        {
+          "label": "Medium",
+          "set": {
+            "audio/mic_noise": "2"
+          }
+        },
+        {
+          "label": "High",
+          "set": {
+            "audio/mic_noise": "3"
+          }
+        }
+      ],
+      "defaults": {
+        "audio/mic_noise": "2"
+      }
+    },
+    {
+      "id": "mouse-aim",
+      "label": "Mouse aim",
+      "group": "Mouse",
+      "help": "The mouse, a finger on the screen and a gyro turn the view exactly, as in the PC game. Xbox Live stays closed while it is on: it is controller only there.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "input/mouse_aim": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "input/mouse_aim": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "input/mouse_aim": "0"
+      }
+    },
+    {
+      "id": "mouse-sensitivity",
+      "label": "Sensitivity",
+      "group": "Mouse",
+      "help": "How far the view turns for each movement of the mouse.",
+      "choices": [
+        {
+          "label": "0.5x",
+          "set": {
+            "input/mouse_sensitivity": "50"
+          }
+        },
+        {
+          "label": "0.75x",
+          "set": {
+            "input/mouse_sensitivity": "75"
+          }
+        },
+        {
+          "label": "1x",
+          "set": {
+            "input/mouse_sensitivity": "100"
+          }
+        },
+        {
+          "label": "1.5x",
+          "set": {
+            "input/mouse_sensitivity": "150"
+          }
+        },
+        {
+          "label": "2x",
+          "set": {
+            "input/mouse_sensitivity": "200"
+          }
+        },
+        {
+          "label": "3x",
+          "set": {
+            "input/mouse_sensitivity": "300"
+          }
+        }
+      ],
+      "defaults": {
+        "input/mouse_sensitivity": "100"
+      }
+    },
+    {
+      "id": "mouse-invert",
+      "label": "Invert",
+      "group": "Mouse",
+      "help": "Moving the mouse forward looks down.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "input/mouse_invert": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "input/mouse_invert": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "input/mouse_invert": "0"
+      }
+    },
+    {
+      "id": "crouch",
+      "label": "Crouch",
+      "group": "Playing",
+      "help": "Hold crouches while the button or key is down. Toggle crouches at one press and stands up at the next.",
+      "choices": [
+        {
+          "label": "Hold",
+          "set": {
+            "input/crouch_toggle": "0"
+          }
+        },
+        {
+          "label": "Toggle",
+          "set": {
+            "input/crouch_toggle": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "input/crouch_toggle": "0"
+      }
+    },
+    {
+      "id": "controllers",
+      "label": "Controllers",
+      "group": "Controllers",
+      "help": "Auto: a controller that Steam Input or DS4Windows also shows as an Xbox one counts once. Takes effect at the next start.",
+      "choices": [
+        {
+          "label": "Auto",
+          "set": {
+            "input/other_controllers": "1"
+          }
+        },
+        {
+          "label": "All (no check)",
+          "set": {
+            "input/other_controllers": "2"
+          }
+        }
+      ],
+      "defaults": {
+        "input/other_controllers": "1"
+      }
+    },
+    {
+      "id": "button-icons",
+      "label": "Button icons",
+      "group": "Controllers",
+      "help": "Whose buttons the game shows. Auto follows what you use: the keyboard, or your controller by its make.",
+      "choices": [
+        {
+          "label": "Auto",
+          "set": {
+            "input/button_icons": "auto"
+          }
+        },
+        {
+          "label": "Keyboard",
+          "set": {
+            "input/button_icons": "keyboard"
+          }
+        },
+        {
+          "label": "Xbox (original)",
+          "set": {
+            "input/button_icons": "xbox"
+          }
+        },
+        {
+          "label": "Xbox 360",
+          "set": {
+            "input/button_icons": "xbox360"
+          }
+        },
+        {
+          "label": "Xbox One / Series",
+          "set": {
+            "input/button_icons": "xboxone"
+          }
+        },
+        {
+          "label": "PlayStation 4",
+          "set": {
+            "input/button_icons": "ps4"
+          }
+        },
+        {
+          "label": "PlayStation 5",
+          "set": {
+            "input/button_icons": "ps5"
+          }
+        },
+        {
+          "label": "Switch Pro",
+          "set": {
+            "input/button_icons": "switch"
+          }
+        },
+        {
+          "label": "Joy-Con",
+          "set": {
+            "input/button_icons": "joycon"
+          }
+        }
+      ],
+      "defaults": {
+        "input/button_icons": "auto"
+      }
+    },
+    {
+      "id": "vibration",
+      "label": "Vibration",
+      "group": "Controllers",
+      "help": "Off keeps every controller still.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "input/vibration": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "input/vibration": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "input/vibration": "1"
+      }
+    },
+    {
+      "id": "gyro-aim",
+      "label": "Gyro aim",
+      "group": "Controllers",
+      "help": "Tilt the controller, handheld or phone to aim. It needs a gyro: PlayStation 4 and 5, Switch and Steam Deck controllers have one. Exact with Mouse aim on.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "input/gyro_aim": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "input/gyro_aim": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "input/gyro_aim": "0"
+      }
+    },
+    {
+      "id": "gyro-sensitivity",
+      "label": "Gyro sensitivity",
+      "group": "Controllers",
+      "help": "How far the view turns as you tilt.",
+      "choices": [
+        {
+          "label": "0.5x",
+          "set": {
+            "input/gyro_sensitivity": "50"
+          }
+        },
+        {
+          "label": "0.75x",
+          "set": {
+            "input/gyro_sensitivity": "75"
+          }
+        },
+        {
+          "label": "1x",
+          "set": {
+            "input/gyro_sensitivity": "100"
+          }
+        },
+        {
+          "label": "1.5x",
+          "set": {
+            "input/gyro_sensitivity": "150"
+          }
+        },
+        {
+          "label": "2x",
+          "set": {
+            "input/gyro_sensitivity": "200"
+          }
+        },
+        {
+          "label": "3x",
+          "set": {
+            "input/gyro_sensitivity": "300"
+          }
+        }
+      ],
+      "defaults": {
+        "input/gyro_sensitivity": "100"
+      }
+    }
+  ],
+  "saves": [
+    "{data}/SaveData"
+  ],
+  "folders": {
+    "game": [
+      {
+        "path": "{install}/game_files"
+      }
+    ],
+    "saves": [
+      {
+        "path": "{data}/SaveData"
+      }
+    ],
+    "data": [
+      {
+        "path": "{data}"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{data}/logs"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "open-saves",
+      "label": "Open the save folder",
+      "open": "saves"
+    },
+    {
+      "id": "open-data",
+      "label": "Open the settings folder",
+      "open": "data",
+      "help": "settings.ini, keymap.ini (the keyboard; F1 in the game changes it), borders for your own border pictures, and your Xbox Live identity if you added one."
+    },
+    {
+      "id": "open-logs",
+      "label": "Open the logs folder",
+      "open": "logs",
+      "help": "One log per run and per map change, the last five kept. Attach the newest to a problem report."
+    }
+  ],
+  "exit_codes": {
+    "20": "The game files are not there. Press Set Up Again on the game's page."
+  },
+  "looks": {
+    "graphics_key": "display/renderer",
+    "in": "main",
+    "lines": 480
+  },
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "d3d11": "11_0"
+      }
+    },
+    "linux": {
+      "glibc": "2.35",
+      "graphics": {
+        "vulkan": "1.1"
+      }
+    },
+    "minimum": {
+      "os": "Windows 10 or 11 64-bit, or 64-bit Linux from 2022 or newer",
+      "gpu": "A graphics card with Direct3D 11 (Windows) or Vulkan",
+      "storage": "2 GB\n8.5 GB with the hi-res texture pack"
+    }
+  }
+}

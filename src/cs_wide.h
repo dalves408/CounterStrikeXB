@@ -19,6 +19,9 @@ void  cs_wide_frustum_end(float saved);
 #include "nv2a_backend.h"
 const Nv2aBatch *cs_wide_art(const Nv2aBatch *pic, const Nv2aTexture *t, const uint8_t *px, uint32_t diffuse, float wide, uint32_t w, uint32_t h);
 #endif
+/* A film's frame (640 x 480, top row first) for a picture wide times as wide as 4:3: what to show over all of it and its size, or NULL: leave
+ * it in the middle. px NULL: no film now. */
+const uint32_t *cs_wide_film(const uint32_t *px, float wide, int *w, int *h);
 
 int   cs_wide_anchor(unsigned frame, float lo, float hi, float top, uint32_t tex);   /* 2D in a match: -1 left edge, 0 middle, 1 right */
 

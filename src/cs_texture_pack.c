@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #define PACK_PATH 2048
 #define PACK_MAX_ENTRIES 32768
@@ -57,13 +60,17 @@ static FILE *pack_open(const char *name)
 #endif
 }
 
-/* The pack's folder: RECOMP_CS_TEXTURE_PACK ("0": none), else texture_pack beside the game. */
+/* The pack's folder: RECOMP_CS_TEXTURE_PACK ("0": none), else the one RecompLauncher's setup step put in its data folder, else
+ * texture_pack beside the game. */
 static int find_root(void)
 {
 #ifdef _WIN32
     WCHAR w[PACK_PATH], *slash;
     DWORD n = GetEnvironmentVariableW(L"RECOMP_CS_TEXTURE_PACK", w, PACK_PATH);
     if (n >= PACK_PATH || (n && wcscmp(w, L"0") == 0)) return 0;
+    if (!n && (n = GetEnvironmentVariableW(L"RECOMPLAUNCHER_DATA", w, PACK_PATH)) != 0) {
+        if (n >= PACK_PATH || wcscat_s(w, PACK_PATH, L"\\texture_pack") || GetFileAttributesW(w) == INVALID_FILE_ATTRIBUTES) n = 0;
+    }
     if (!n) {
         n = GetModuleFileNameW(NULL, w, PACK_PATH);
         if (!n || n >= PACK_PATH || !(slash = wcsrchr(w, L'\\')) ||
@@ -74,6 +81,7 @@ static int find_root(void)
     const char *e = getenv("RECOMP_CS_TEXTURE_PACK");
     char *slash;
     if (e && *e) return strcmp(e, "0") != 0 && snprintf(root, sizeof root, "%s", e) < (int)sizeof root;
+    if ((e = getenv("RECOMPLAUNCHER_DATA")) != NULL && *e && snprintf(root, sizeof root, "%s/texture_pack", e) < (int)sizeof root && !access(root, R_OK)) return 1;
     if (!GetModuleFileNameA(NULL, root, sizeof root - 16)) return 0;
     for (slash = root; *slash; slash++) if (*slash == '\\') *slash = '/';
     if (!(slash = strrchr(root, '/'))) return 0;

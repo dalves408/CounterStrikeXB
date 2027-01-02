@@ -43,7 +43,10 @@ void csui_background(HDC dc, const RECT *r);
 void csui_dial(HDC dc, const CsUiFonts *f, const RECT *r, int right);
 /* A box with its left edge slanted (bottom-left further out), as the manual's labels. */
 void csui_slant(HDC dc, const RECT *r, int slant, COLORREF fill, COLORREF edge);
+/* Text in the menus' language (cs_lang.h): every text of this file goes through it. */
 void csui_text(HDC dc, HFONT font, COLORREF color, const RECT *r, const char *s, UINT fmt);
+/* A message box, in the menus' language. */
+int  csui_message(HWND h, const char *s, UINT flags);
 /* A heading with the manual's dark outline. */
 void csui_heading(HDC dc, HFONT font, const RECT *r, const char *s, UINT fmt);
 
@@ -55,6 +58,8 @@ int  csui_title(HDC dc, const CsUiFonts *f, const RECT *band, const char *title)
 void csui_tab(HDC dc, const CsUiFonts *f, const RECT *r, const char *text, int active, int focused);
 /* A key slot on the Controls page: the key's name, selected, or waiting for a key. */
 void csui_keyslot(HDC dc, const CsUiFonts *f, const RECT *r, const char *text, int selected, int listening);
+/* The first of these fonts, each smaller, that has s in w pixels; else the last. */
+HFONT csui_fitting(HDC dc, const char *s, int w, HFONT a, HFONT b, HFONT c);
 /* The width text takes in a font. */
 int  csui_text_w(HDC dc, HFONT font, const char *s);
 /* A section heading on a slanted box, with a gold leader line to the right. */

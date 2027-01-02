@@ -36,8 +36,10 @@
 #include "cs_wide.h"
 #include "cs_borders.h"
 #include "cs_ui.h"
+#include "cs_lang.h"
 #include "cs_page.h"
 #include "cs_pad.h"
+#include "cs_prompt.h"
 #include "cs_voice.h"
 #include "apu/apu.h"
 #include "video/video_player.h"
@@ -110,8 +112,9 @@ static const char *page_text(CsPage *p, const CsOption *o, int k)
     static char buf[64];
     float a = cs_wide_aspect();                  /* what cs_wide_apply found for this screen */
     (void)p;
+    if (o->section && !strcmp(o->section, "pad") && cs_prompt_style() != PROMPT_KEYS) return cs_prompt_art_name(cs_prompt_style(), o->choice[k].value);   /* as on the controller in use */
     if (!cs_option_is(o, "widescreen") || o->choice[k].value != 1) return NULL;
-    snprintf(buf, sizeof buf, "Your screen (%s)", cs_settings_aspect_name(a < 4.0f / 3.0f + 0.01f ? 0.0f : a));
+    snprintf(buf, sizeof buf, T("Your screen (%s)"), cs_settings_aspect_name(a < 4.0f / 3.0f + 0.01f ? 0.0f : a));
     return buf;
 }
 static void page_put(CsPage *p, const CsOption *o, int k)
@@ -547,6 +550,7 @@ static void page_keys(CsPage *p)
 {
     if (!cs_keys_save(p->keys)) cs_page_say(p, "keymap.ini could not be saved.");
     xbox_InputKeyboardReload();
+    cs_prompt_keys_changed();
     cs_voice_apply();                            /* the talk key */
 }
 static void page_open(void)

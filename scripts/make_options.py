@@ -33,7 +33,16 @@ def load():
 
 
 def c(s):
-    return 'NULL' if s is None else json.dumps(s, ensure_ascii=True)
+    """s as a C string: UTF-8, whatever the compiler takes the file for."""
+    if s is None:
+        return 'NULL'
+    out = ''
+    for b in s.encode('utf-8'):
+        if b >= 127 or b < 32:
+            out += '\\n' if b == 10 else '\\%03o' % b
+        else:
+            out += '\\' + chr(b) if chr(b) in '"\\' else chr(b)
+    return '"' + out + '"'
 
 
 def header(table):

@@ -170,6 +170,14 @@ void cs_mouse_look(void)
     uint32_t ebp = g_ebp, esp = g_esp, efl = g_eflags, buf;
     float scale, pitch, yaw, dp, dyaw, lp;
     InterlockedExchange(&s_play_tick, (LONG)GetTickCount());
+#ifdef CS_TEST_BOT
+    {   /* CS_LOOK_LOG=1: where the view points, whenever it stands still again */
+        static int want = -1; static float y0, p0, y1, p1; static DWORD t; float y = getf(LOOK_YAW), p = getf(LOOK_PITCH);
+        if (want < 0) want = getenv("CS_LOOK_LOG") != NULL;
+        if (want && (y != y1 || p != p1)) { if (!t) { y0 = y1; p0 = p1; } t = GetTickCount(); y1 = y; p1 = p; }
+        else if (want && t && GetTickCount() - t > 250) { fprintf(stderr, "[CS-LOOK] turned %.1f, %.1f degrees\n", fmodf(y0 - y1 + 540.0f, 360.0f) - 180.0f, p1 - p0); t = 0; }
+    }
+#endif
     tx = (float)InterlockedExchange(&s_turn_x, 0) / 65536.0f;
     ty = (float)InterlockedExchange(&s_turn_y, 0) / 65536.0f;
     if ((!mkb_take_mouse(&dx, &dy) && tx == 0 && ty == 0) || cs_overlay_active() || !cs_mouse_exact())

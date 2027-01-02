@@ -31,6 +31,7 @@
 #include <string.h>
 #include "manifest.h"
 #include "tu_apply.h"
+#include "setup.h"            /* the texture pack: port/src/texpack.c */
 
 #define SECTOR 2048ull
 static const unsigned long long XDVDFS_OFFSETS[] = { 0, 0x18300000ull, 0x0FD90000ull, 0x02080000ull };
@@ -43,6 +44,7 @@ static HANDLE g_img = INVALID_HANDLE_VALUE;
 static unsigned long long g_base;
 static int g_err;
 static int g_hash_only;      /* 1 while extracting only default.xbe to hash it */
+static double g_share = 0.9; /* of the launcher's progress bar: less when the textures follow */
 static int g_sdk;            /* --prepare: progress in the launcher's "progress <fraction> <text>" form */
 
 static int manifest_find(const char *rel)
@@ -57,7 +59,7 @@ static int manifest_find(const char *rel)
 static void progress(void)
 {
     if (g_sdk)
-        printf("progress %.4f Copying game files\n", 0.05 + 0.9 * (double)g_done / (double)MANIFEST_BYTES);
+        printf("progress %.4f Copying game files\n", 0.05 + g_share * (double)g_done / (double)MANIFEST_BYTES);
     else
         printf("PROGRESS %llu %llu\n", g_done, (unsigned long long)MANIFEST_BYTES);
     fflush(stdout);
@@ -413,11 +415,44 @@ static int complete(const WCHAR *dir)
     return tu_apply_file(p, patch) >= 0;
 }
 
-static int sdk_prepare(const WCHAR *source, const WCHAR *destination)
+/* The launcher's tick "Hi-res textures" (--fetch-hd-textures): the pack goes in the data folder, which updates leave alone,
+ * and what this step put there goes again with the tick off. port/src/texpack.c works in the current folder here: its names
+ * are ASCII, the folder's may not be. */
+int setup_stopped(void) { return 0; }                   /* the launcher ends the step and all it started */
+int port_rmtree(const char *p)
 {
-    WCHAR dest[MAX_PATH], stage[MAX_PATH], backup[MAX_PATH], parent[MAX_PATH], *sl;
+    WCHAR w[MAX_PATH], full[MAX_PATH];
+    DWORD n;
+    if (!MultiByteToWideChar(CP_UTF8, 0, p, -1, w, MAX_PATH) || !(n = GetFullPathNameW(w, MAX_PATH, full, NULL)) || n >= MAX_PATH) return 1;
+    if (GetFileAttributesW(full) != INVALID_FILE_ATTRIBUTES) remove_tree(full);
+    return 0;
+}
+static void sdk_say(double at, const char *what) { printf("progress %.4f %s\n", at, what); fflush(stdout); }
+static int sdk_textures(int want, double lo)
+{
+    static const char MARK[] = "texture_pack/recomplauncher.txt";
+    const char *bad;
+    FILE *f = NULL;
+    if (!want) {
+        port_rmtree("texture_download");
+        if (GetFileAttributesA(MARK) != INVALID_FILE_ATTRIBUTES) port_rmtree("texture_pack");
+        return 0;
+    }
+    bad = texpack_install(".", ".", "texture_download", sdk_say, lo, 0.99);
+    if (!bad) {
+        if (fopen_s(&f, MARK, "w") || fputs("Put here by the game's setup step. It is removed when Hi-res textures is turned off in RecompLauncher.\n", f) < 0) bad = "The texture pack could not be written.";
+        if (f && fclose(f)) bad = "The texture pack could not be written.";
+    }
+    if (bad) { printf("%s\nThe game itself is ready. Set up again to try once more, or turn Hi-res textures off and set up again to play without them.\n", bad); return 10; }
+    port_rmtree("texture_download");
+    return 0;
+}
+
+static int sdk_prepare(const WCHAR *source, const WCHAR *destination, int hd)
+{
+    WCHAR dest[MAX_PATH], stage[MAX_PATH], backup[MAX_PATH], parent[MAX_PATH], data[MAX_PATH], from[MAX_PATH], *sl;
     DWORD n = GetFullPathNameW(destination, MAX_PATH, dest, NULL), attr;
-    int r, had_old = 0;
+    int r, had_old = 0, todo = 0;
 
     g_sdk = 1;
     while (n > 3 && (dest[n - 1] == L'\\' || dest[n - 1] == L'/')) dest[--n] = 0;
@@ -427,7 +462,22 @@ static int sdk_prepare(const WCHAR *source, const WCHAR *destination)
     wcscpy_s(parent, MAX_PATH, dest);
     sl = wcsrchr(parent, L'\\');
     if (sl) { *sl = 0; SHCreateDirectoryExW(NULL, parent, NULL); }
-    if (complete(dest)) { puts("progress 1 Already set up"); return 0; }
+    if (source && *source) {                         /* whole, before the current folder changes */
+        DWORD k = GetFullPathNameW(source, MAX_PATH, from, NULL);
+        if (k && k < MAX_PATH) source = from;
+    }
+    n = GetEnvironmentVariableW(L"RECOMPLAUNCHER_DATA", data, MAX_PATH);
+    if (n >= MAX_PATH) n = 0;
+    if (n && hd) SHCreateDirectoryExW(NULL, data, NULL);
+    if (n && SetCurrentDirectoryW(data)) {
+        if (hd) todo = !texpack_installed("."); else sdk_textures(0, 0);
+    } else if (hd) { puts("RECOMPLAUNCHER_DATA is missing."); return 6; }
+    if (todo) g_share = 0.2;
+    if (complete(dest)) {
+        if (!todo) { puts("progress 1 Already built"); return 0; }
+        if ((r = sdk_textures(1, 0.02)) == 0) puts("progress 1 The hi-res textures are ready");
+        return r;
+    }
     if (!source || !*source) { puts("The game files are not complete. Choose your disc image or folder again."); return 2; }
     puts("progress 0.02 Checking your copy of the game");
     fflush(stdout);
@@ -454,6 +504,7 @@ static int sdk_prepare(const WCHAR *source, const WCHAR *destination)
         return 6;
     }
     if (had_old) remove_tree(backup);
+    if (todo && (r = sdk_textures(1, 0.25)) != 0) return r;
     puts("progress 1 Game files are ready");
     fflush(stdout);
     return 0;
@@ -463,13 +514,14 @@ int wmain(int argc, wchar_t **argv)
 {
     if (argc >= 2 && !wcscmp(argv[1], L"--prepare")) {
         const WCHAR *src = NULL, *out = NULL;
-        int i;
+        int i, hd = 0;
         for (i = 2; i < argc; i++) {
             if (!wcsncmp(argv[i], L"--game=", 7)) src = argv[i] + 7;
             else if (!wcsncmp(argv[i], L"--out=", 6)) out = argv[i] + 6;
+            else if (!wcscmp(argv[i], L"--fetch-hd-textures")) hd = 1;
         }
         if (!out || !*out) { puts("--out=<folder> is missing."); return 6; }
-        return sdk_prepare(src, out);
+        return sdk_prepare(src, out, hd);
     }
     if (argc < 3) { printf("usage: cs_import <iso or folder> <dest folder> | --prepare [--game=<iso or folder>] --out=<dest folder>\n"); return 2; }
     return run_import(argv[1], argv[2]);

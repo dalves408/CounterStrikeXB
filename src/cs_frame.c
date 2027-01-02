@@ -40,6 +40,8 @@
 #include "cs_frame.h"
 #include "cs_settings.h"
 #include "cs_borders.h"
+#include "cs_lang.h"
+#include "cs_ui.h"
 
 #define WM_FB_TOGGLE_FULLSCREEN (WM_APP + 0x46)   /* the toolkit's (fb_present.c) */
 #define WM_FRAME_CHAIN_DONE     (WM_APP + 0x47)
@@ -152,7 +154,7 @@ static void paint(HWND h)
         HGDIOBJ old = SelectObject(dc, f);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(200, 200, 190));
-        DrawTextA(dc, "Loading...", -1, &c, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        csui_text(dc, f, RGB(200, 200, 190), &c, "Loading...", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(dc, old);
         DeleteObject(f);
     }
@@ -339,6 +341,7 @@ int cs_frame_main(int *exit_code)
     }
     cs_settings_load(&set);
     g_cs_settings = set;
+    cs_lang_set(set.language);
     s_wide = set.widescreen;
     for (scale = 2;; scale--) {
         r.left = r.top = 0; r.right = frame_width(480 * scale, &set, NULL); r.bottom = 480 * scale;
@@ -356,7 +359,7 @@ int cs_frame_main(int *exit_code)
     if (set.fullscreen) toggle_fullscreen();
     UpdateWindow(s_frame);
     if (!start_game()) {
-        MessageBoxA(s_frame, "The game could not be started.", "Counter-Strike", MB_ICONERROR);
+        csui_message(s_frame, "The game could not be started.", MB_ICONERROR);
         *exit_code = 1;
         return 1;
     }

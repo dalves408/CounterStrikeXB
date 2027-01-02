@@ -9,7 +9,7 @@
  * reads the same things here:
  *
  *   %LOCALAPPDATA%\CounterStrikeXB\eeprom.bin               the console's EEPROM
- *   %LOCALAPPDATA%\CounterStrikeXB\settings.ini             [insignia] hdd_key=
+ *   %LOCALAPPDATA%\CounterStrikeXB\hdd_key.ini              [insignia] hdd_key=
  *   %LOCALAPPDATA%\CounterStrikeXB\drive_config.bin         the drive's config sectors 8-23
  *
  * This program checks what the player gives it and writes those. An account
@@ -772,7 +772,7 @@ static int save_identity(void)
         tell("The EEPROM could not be saved.", MB_ICONERROR);
         return 0;
     }
-    if (!cs_settings_path("settings.ini", ini, sizeof ini, 1) || !WritePrivateProfileStringA("insignia", "hdd_key", t, ini)) {
+    if (!cs_settings_path("settings.ini", ini, sizeof ini, 1) || !cs_hdd_key_put(t)) {
         tell("The hard-drive key could not be saved.", MB_ICONERROR);
         return 0;
     }
@@ -1011,11 +1011,9 @@ static void load_current(void)
         SetWindowTextA(s_ee, path);
         check_eeprom(path);
     }
-    if (cs_settings_path("settings.ini", ini, sizeof ini, 0)) {
-        GetPrivateProfileStringA("insignia", "hdd_key", "", t, sizeof t, ini);
-        if (t[0]) { SetWindowTextA(s_key, t); check_key(); }
-        SecureZeroMemory(t, sizeof t);
-    }
+    if (!cs_settings_path("settings.ini", ini, sizeof ini, 0)) ini[0] = 0;
+    if (cs_hdd_key_get(t, sizeof t)) { SetWindowTextA(s_key, t); check_key(); }
+    SecureZeroMemory(t, sizeof t);
     if (cs_settings_path("lankey.bin", path, sizeof path, 0) && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES)
         say(s_lan_st, GetPrivateProfileIntA("network", "real_xbox", 0, ini) == 1
                       ? "On: System Link plays with xemu and players who turned it on."

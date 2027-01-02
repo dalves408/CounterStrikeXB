@@ -23,6 +23,7 @@ enum { NONE, MENU, TITLE, LOAD };
 
 static Nv2aVertex s_v[MAX_V];
 static uint32_t s_n, s_color;
+static int s_dusk;          /* this picture's sides darken towards the screen's edges */
 static float s_side, s_px, s_py, s_tw, s_th, s_w, s_h;
 
 /* The picture's colour around a point (0..1), from a DXT block's two colours. */
@@ -52,6 +53,12 @@ static int kind_of(const Nv2aTexture *t, const uint8_t *px)
     return NONE;
 }
 
+static uint32_t dusk(float x)
+{
+    float d = x < 0.0f ? -x : x > 640.0f ? x - 640.0f : 0.0f, k = 1.0f - d / 270.0f;
+    uint32_t m = s_dusk ? (uint32_t)(k * 256.0f) : 256u;
+    return ((s_color >> 16 & 255) * m >> 8) << 16 | ((s_color >> 8 & 255) * m >> 8) << 8 | (s_color & 255) * m >> 8;
+}
 /* One rectangle; an edge that fades in makes a cell of its own. */
 static void rect(float dx, float dy, float w, float h, float sx, float sy, float sw, float sh, float fl, float ft, float fr, float fb)
 {
@@ -79,7 +86,7 @@ static void rect(float dx, float dy, float w, float h, float sx, float sy, float
                 v->x = (dx + x[cx] + s_side) * s_px; v->y = (dy + y[cy]) * s_py; v->rhw = 1.0f;
                 v->u = (sx + x[cx] / w * sw) * s_tw; v->v = (sy + y[cy] / h * sh) * s_th;
                 v->tex[0][0] = v->u / s_w; v->tex[0][1] = v->v / s_h; v->tex[0][3] = 1.0f; v->fog = 1.0f;
-                v->diffuse = s_color | (uint32_t)(ax[cx] * ay[cy] * 255.0f + 0.5f) << 24;
+                v->diffuse = dusk(dx + x[cx]) | (uint32_t)(ax[cx] * ay[cy] * 255.0f + 0.5f) << 24;
             }
         }
 }
@@ -114,6 +121,7 @@ const Nv2aBatch *cs_wide_art(const Nv2aBatch *pic, const Nv2aTexture *t, const u
         s_tw = (float)t->width / 640.0f; s_th = (float)t->height / 480.0f;
         /* a picture fading in or out: as it is over black, for the pieces lie on top of each other */
         s_color = ((diffuse >> 16 & 255) * a / 255u) << 16 | ((diffuse >> 8 & 255) * a / 255u) << 8 | (diffuse & 255) * a / 255u;
+        s_dusk = kind == LOAD;
         if (kind == MENU) {
             int c[3];
             pieces(MENU_L, N(MENU_L), 1);
@@ -132,4 +140,71 @@ const Nv2aBatch *cs_wide_art(const Nv2aBatch *pic, const Nv2aTexture *t, const u
     b.vertices = s_v; b.count = s_n; b.texture = tex; b.state = &st;
     if (b.stages) { b.stages = tex; b.stage_valid = 1; }
     return s_n ? &b : NULL;
+}
+
+/* ---- the films ----
+ * The logos' film and the game's own trailer are shown larger, so that they fill the screen's width; what is lost is sky
+ * above and below. The notice before online play has words near the top, so it is carried on to the sides like the title. Films on black
+ * (the Valve logo, the credits) stay in the middle, where black continues them. Told apart by the frame: once both its
+ * sides show something the film fills the screen, until a black frame. */
+static int film_kind(const uint32_t *px, int had)
+{
+    static const short P[5][2] = { { 8, 20 }, { 628, 20 }, { 8, 460 }, { 628, 460 }, { 320, 472 } };
+    int x, y, lit = 0, l = 0, r = 0, i;
+    for (y = 0; y < 480; y += 4)
+        for (x = 0; x < 640; x += 4) {
+            uint32_t p = px[y * 640 + x];
+            if ((p >> 16 & 255) <= 28 && (p >> 8 & 255) <= 28 && (p & 255) <= 28) continue;
+            lit++; l += x < 16; r += x >= 624;
+        }
+    if (lit < 40) return 0;                         /* of 19200 */
+    if (had) return had;
+    if (l < 20 || r < 20) return 0;                 /* of 480 */
+    for (i = 0; i < 5; i++) {
+        uint32_t p = px[P[i][1] * 640 + P[i][0]];
+        int cr = (int)(p >> 16 & 255), cg = (int)(p >> 8 & 255), cb = (int)(p & 255);
+        if (cr <= 16 || cb * 3 >= cr || abs(cr - cg) * 3 >= cg) return 1;
+    }
+    return 2;
+}
+static void film_pieces(uint32_t *o, int ow, int side, const uint32_t *px, const short (*p)[4], size_t n, int left)
+{
+    for (; n--; p++) {
+        int dy = (*p)[1] & 4095, top = (*p)[1] & 4096, x, y;
+        for (y = 0; y < (int)PIECE; y++)
+            for (x = 0; x < (int)PIECE; x++) {
+                int tx = (*p)[0] + x, e = left ? (int)PIECE - 1 - x : x, a = 256;
+                uint32_t s, *d;
+                if (tx < -side || tx >= 640 + side || (tx >= 0 && tx < 640)) continue;
+                if (e < (int)OVER) a = (2 * e + 1) * 256 / (2 * (int)OVER);
+                if (top && y < (int)OVER) a = a * (2 * y + 1) / (2 * (int)OVER);
+                s = px[((*p)[3] + y) * 640 + (*p)[2] + x];
+                d = &o[(dy + y) * ow + side + tx];
+                *d = 0xFF000000u | (((*d & 0xFF00FFu) * (uint32_t)(256 - a) + (s & 0xFF00FFu) * (uint32_t)a) >> 8 & 0xFF00FFu)
+                                 | (((*d & 0xFF00u) * (uint32_t)(256 - a) + (s & 0xFF00u) * (uint32_t)a) >> 8 & 0xFF00u);
+            }
+    }
+}
+const uint32_t *cs_wide_film(const uint32_t *px, float wide, int *w, int *h)
+{
+    static int kind;
+    static uint32_t *out; static int cap;
+    int side, y;
+    if (!px || wide <= 1.0f) { kind = 0; return NULL; }
+    if (!(kind = film_kind(px, kind))) return NULL;
+    if (kind == 1 || wide > (640.0f + 2.0f * REACH) / 640.0f) {
+        *w = 640; *h = (int)(480.0f / wide + 0.5f);
+        return px + (480 - *h) / 2 * 640;
+    }
+    side = (int)(320.0f * (wide - 1.0f) + 0.5f);
+    *w = 640 + 2 * side; *h = 480;
+    if (cap < *w * 480) { free(out); cap = 0; if (!(out = (uint32_t *)malloc((size_t)*w * 480u * 4u))) return NULL; cap = *w * 480; }
+    for (y = 0; y < 480; y++) {                     /* the pieces fade in over the picture's own edge */
+        uint32_t *o = out + y * *w; int x;
+        for (x = 0; x < side; x++) { o[x] = px[y * 640 + side - 1 - x]; o[side + 640 + x] = px[y * 640 + 639 - x]; }
+        memcpy(o + side, px + y * 640, 640 * 4);
+    }
+    film_pieces(out, *w, side, px, ESRB_L, N(ESRB_L), 1);
+    film_pieces(out, *w, side, px, ESRB_R, N(ESRB_R), 0);
+    return out;
 }

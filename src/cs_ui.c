@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "cs_ui.h"
+#include "cs_lang.h"
 
 static const COLORREF DARK[P_COLORS] = {
     [P_NAVY] = RGB(10, 26, 56), [P_NAVY_LIT] = RGB(24, 56, 104), [P_EDGE] = RGB(132, 166, 206), [P_GOLD] = RGB(226, 198, 42),
@@ -195,19 +196,56 @@ void csui_slant(HDC dc, const RECT *r, int slant, COLORREF fill, COLORREF edge)
     poly(dc, p, 4, fill, edge);
 }
 
+#ifdef _WIN32
+/* s in the menus' language, and a font for it: none of the menus' own has Korean. Free the font when it is another one. */
+static int wide(HFONT *font, const char *s, WCHAR *w, int cap)
+{
+    LOGFONTW lf;
+    int i, n;
+    s = cs_tr(s);
+    n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, w, cap);
+    if (n <= 0) n = MultiByteToWideChar(CP_ACP, 0, s, -1, w, cap);          /* a file's name */
+    if (n <= 0) { w[0] = 0; return 0; }
+    for (i = 0; i < n; i++) if (w[i] >= 0x1100) break;
+    if (i < n && GetObjectW(*font, sizeof lf, &lf)) {
+        lf.lfWidth = 0; lf.lfCharSet = HANGUL_CHARSET; lf.lfHeight = lf.lfHeight * 15 / 16;
+        if (lf.lfWeight > FW_BOLD) lf.lfWeight = FW_BOLD;
+        wcscpy(lf.lfFaceName, L"Malgun Gothic");
+        *font = CreateFontIndirectW(&lf);
+    }
+    return n - 1;
+}
+#define TEXT_IN(font, s) WCHAR w_[1400]; HFONT f_ = font; int n_ = wide(&f_, s, w_, 1400); HGDIOBJ o = SelectObject(dc, f_)
+#define TEXT_OUT(font) do { SelectObject(dc, o); if (f_ != font) DeleteObject(f_); } while (0)
+#define DRAW(r, fmt) DrawTextW(dc, w_, n_, r, fmt)
+#define EXTENT(sz) GetTextExtentPoint32W(dc, w_, n_, sz)
+int csui_message(HWND h, const char *s, UINT flags)
+{
+    WCHAR w[2000];
+    if (!MultiByteToWideChar(CP_UTF8, 0, cs_tr(s), -1, w, 2000)) return 0;
+    return MessageBoxW(h, w, L"Counter-Strike", flags);
+}
+#else                                               /* port/src/gdi.c reads UTF-8 */
+#define TEXT_IN(font, s) const char *t_ = cs_tr(s); HGDIOBJ o = SelectObject(dc, font)
+#define TEXT_OUT(font) SelectObject(dc, o)
+#define DRAW(r, fmt) DrawTextA(dc, t_, -1, r, fmt)
+#define EXTENT(sz) GetTextExtentPoint32A(dc, t_, (int)strlen(t_), sz)
+int csui_message(HWND h, const char *s, UINT flags) { return MessageBoxA(h, cs_tr(s), "Counter-Strike", flags); }
+#endif
+
 void csui_text(HDC dc, HFONT font, COLORREF color, const RECT *r, const char *s, UINT fmt)
 {
     RECT t = *r;
-    HGDIOBJ o = SelectObject(dc, font);
+    TEXT_IN(font, s);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, color);
     if ((fmt & DT_WORDBREAK) && (fmt & DT_VCENTER)) {   /* DrawText centres only single lines */
         RECT c = t;
-        DrawTextA(dc, s, -1, &c, fmt | DT_NOPREFIX | DT_CALCRECT);
+        DRAW(&c, fmt | DT_NOPREFIX | DT_CALCRECT);
         if (c.bottom - c.top < t.bottom - t.top) t.top += ((t.bottom - t.top) - (c.bottom - c.top)) / 2;
     }
-    DrawTextA(dc, s, -1, &t, fmt | DT_NOPREFIX);
-    SelectObject(dc, o);
+    DRAW(&t, fmt | DT_NOPREFIX);
+    TEXT_OUT(font);
 }
 
 void csui_heading(HDC dc, HFONT font, const RECT *r, const char *s, UINT fmt)
@@ -224,11 +262,16 @@ void csui_heading(HDC dc, HFONT font, const RECT *r, const char *s, UINT fmt)
 
 static int text_w(HDC dc, HFONT font, const char *s)
 {
-    SIZE sz;
-    HGDIOBJ o = SelectObject(dc, font);
-    GetTextExtentPoint32A(dc, s, (int)strlen(s), &sz);
-    SelectObject(dc, o);
+    SIZE sz = { 0, 0 };
+    TEXT_IN(font, s);
+    EXTENT(&sz);
+    TEXT_OUT(font);
     return sz.cx;
+}
+
+HFONT csui_fitting(HDC dc, const char *s, int w, HFONT a, HFONT b, HFONT c)
+{
+    return text_w(dc, a, s) <= w ? a : text_w(dc, b, s) <= w ? b : c;
 }
 
 int csui_title(HDC dc, const CsUiFonts *f, const RECT *band, const char *title)
@@ -255,7 +298,7 @@ void csui_tab(HDC dc, const CsUiFonts *f, const RECT *r, const char *text, int a
 {
     COLORREF fill = active ? (focused ? CSUI_GOLD : CSUI_NAVY_LIT) : CSUI_NAVY;
     csui_slant(dc, r, csui_px(f, 10), fill, active ? CSUI_GOLD : CSUI_EDGE);
-    csui_text(dc, f->head, active && focused ? RGB(16, 22, 34) : (active ? CSUI_WHITE : CSUI_DIM), r, text,
+    csui_text(dc, csui_fitting(dc, text, r->right - r->left - csui_px(f, 14), f->head, f->value, f->fine), active && focused ? RGB(16, 22, 34) : (active ? CSUI_WHITE : CSUI_DIM), r, text,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
@@ -301,7 +344,7 @@ void csui_option(HDC dc, const CsUiFonts *f, const RECT *row, const char *label,
     csui_slant(dc, row, csui_px(f, 12), selected ? CSUI_NAVY_LIT : CSUI_NAVY, selected ? CSUI_GOLD : CSUI_EDGE);
     lr.left += csui_px(f, 22);
     lr.right = row->right - bw - csui_px(f, 6);
-    csui_text(dc, f->body, selected ? CSUI_WHITE : CSUI_TEXT, &lr, label,
+    csui_text(dc, csui_fitting(dc, label, lr.right - lr.left, f->body, f->fine, f->fine), selected ? CSUI_WHITE : CSUI_TEXT, &lr, label,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     SetRect(&box, row->right - bw, row->top + csui_px(f, 4), row->right - csui_px(f, 6), row->bottom - csui_px(f, 4));
     a = box.bottom - box.top;
@@ -310,7 +353,7 @@ void csui_option(HDC dc, const CsUiFonts *f, const RECT *row, const char *label,
     tri(dc, (l.left + l.right) / 2, (l.top + l.bottom) / 2, csui_px(f, 5), -1, selected ? CSUI_GOLD : CSUI_DIM);
     tri(dc, (rr.left + rr.right) / 2, (rr.top + rr.bottom) / 2, csui_px(f, 5), 1, selected ? CSUI_GOLD : CSUI_DIM);
     SetRect(&v, l.right, box.top, rr.left, box.bottom);
-    csui_text(dc, f->value, selected ? CSUI_CREAM : CSUI_WHITE, &v, value,
+    csui_text(dc, csui_fitting(dc, value, v.right - v.left, f->value, f->fine, f->fine), selected ? CSUI_CREAM : CSUI_WHITE, &v, value,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (left) *left = l;
     if (right) *right = rr;
@@ -319,7 +362,7 @@ void csui_option(HDC dc, const CsUiFonts *f, const RECT *row, const char *label,
 void csui_button(HDC dc, const CsUiFonts *f, const RECT *r, const char *text, int selected)
 {
     csui_slant(dc, r, csui_px(f, 12), selected ? CSUI_GOLD : CSUI_NAVY, selected ? CSUI_GOLD : CSUI_EDGE);
-    csui_text(dc, f->head, selected ? RGB(16, 22, 34) : CSUI_WHITE, r, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    csui_text(dc, csui_fitting(dc, text, r->right - r->left - csui_px(f, 18), f->head, f->value, f->fine), selected ? RGB(16, 22, 34) : CSUI_WHITE, r, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
 void csui_note(HDC dc, const CsUiFonts *f, const RECT *r, const char *text, COLORREF color)

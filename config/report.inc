@@ -93,7 +93,7 @@ static void do_report(HWND h)
         ShellExecuteA(h, "open", logs, NULL, NULL, SW_SHOWNORMAL);
     }
     ShellExecuteA(h, "open", url, NULL, NULL, SW_SHOWNORMAL);
-    MessageBoxA(h, newest[0]
+    csui_message(h, newest[0]
                 ? "Two windows opened:\n\n"
                   "  - your logs folder, with the newest log selected\n"
                   "  - a new problem report on GitHub (it needs a free GitHub account)\n\n"
@@ -103,6 +103,6 @@ static void do_report(HWND h)
                   "Using RecompLauncher? Its own report button sends the log for you."
                 : "Your logs folder and a new problem report on GitHub opened. There is no log yet: play until the problem "
                   "happens, then click Report a problem again.",
-                "Counter-Strike", MB_ICONINFORMATION);
+                MB_ICONINFORMATION);
     status("The logs folder and the problem report page opened.");
 }

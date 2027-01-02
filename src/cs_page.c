@@ -3,6 +3,7 @@
 #include <string.h>
 #include "cs_page.h"
 #include "cs_ui.h"
+#include "cs_lang.h"
 #include "cs_borders.h"
 
 #define KEYS(p) ((p)->tab == CS_TAB_KEYS_PAGE)
@@ -150,7 +151,9 @@ void cs_page_draw(CsPage *p, HDC dc, int w, int h)
     RECT all, band, note;
     int x, y, i, n = tabs(), tx;
     const char *hint;
-    char line[400];
+    float squeeze;
+    char line[700];
+    cs_lang_set(p->set->language);
     if (p->sub) { p->sub->draw(p, dc, w, h); return; }
 
     csui_fonts_make(&f, csui_fit(w, h, &x, &y));
@@ -161,10 +164,15 @@ void cs_page_draw(CsPage *p, HDC dc, int w, int h)
     csui_background(dc, &all);
     SetRect(&band, 0, y + csui_px(&f, 10), w, y + csui_px(&f, 76));
     tx = csui_title(dc, &f, &band, "Settings") + csui_px(&f, 24);
+    {   /* the tabs as wide as their names, or narrower where a language's would not fit */
+        int want = 0, room = x + csui_px(&f, 940) - tx, each = csui_px(&f, 31);
+        for (i = 0; i < n && i < CS_PAGE_TABS; i++) if (tab_here(p, i)) { want += csui_text_w(dc, f.head, cs_tab_name[i]); room -= each; }
+        squeeze = want > room && want ? (float)room / (float)want : 1.0f;
+    }
     for (i = 0; i < n && i < CS_PAGE_TABS; i++) {
         int tw;
         if (!tab_here(p, i)) continue;
-        tw = csui_text_w(dc, f.head, cs_tab_name[i]) + csui_px(&f, 26);
+        tw = (int)((float)csui_text_w(dc, f.head, cs_tab_name[i]) * squeeze) + csui_px(&f, 26);
         SetRect(&p->tab_r[i], tx, band.top + csui_px(&f, 14), tx + tw, band.bottom - csui_px(&f, 18));
         csui_tab(dc, &f, &p->tab_r[i], cs_tab_name[i], i == p->tab, p->sel < 0);
         tx += tw + csui_px(&f, 5);
@@ -177,7 +185,7 @@ void cs_page_draw(CsPage *p, HDC dc, int w, int h)
                              "A key does one thing: giving it to another action moves it there.";
     else if (p->sel >= 0 && p->sel < p->rows) {
         const CsOption *o = p->row[p->sel];
-        snprintf(line, sizeof line, "%s%s", o->help, o->flags & CS_OPT_NEXT ? " Applies the next time the game starts." : "");
+        snprintf(line, sizeof line, "%s%s", T(o->help), o->flags & CS_OPT_NEXT ? T(" Applies the next time the game starts.") : "");
         hint = line;
     } else hint = p->touch ? "Tap a line's arrows to change it. Changes are saved as you go." : "Arrows, a controller or the mouse choose and change; Tab turns the page.";
     SetRect(&note, x + csui_px(&f, 110), y + csui_px(&f, 514), x + csui_px(&f, 850), y + csui_px(&f, 566));
@@ -249,8 +257,8 @@ static void heard(CsPage *p, int vk)                /* the waiting slot gets a k
     cs_keys_name(vk, n, sizeof n);
     if (from >= 0 && from != a->control) {
         for (k = 0; k < cs_key_action_count && cs_key_actions[k].control != from; k++) ;
-        snprintf(p->status, sizeof p->status, "%s is now \"%s\" (it was \"%s\").", n, a->label, k < cs_key_action_count ? cs_key_actions[k].label : "another action");
-    } else snprintf(p->status, sizeof p->status, "%s is now \"%s\".", n, a->label);
+        snprintf(p->status, sizeof p->status, T("%s is now \"%s\" (it was \"%s\")."), T(n), T(a->label), T(k < cs_key_action_count ? cs_key_actions[k].label : "another action"));
+    } else snprintf(p->status, sizeof p->status, T("%s is now \"%s\"."), T(n), T(a->label));
     if (p->keys_changed) p->keys_changed(p);
 }
 

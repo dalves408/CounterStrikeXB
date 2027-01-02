@@ -58,6 +58,7 @@
 
 #include "cs_gpu.h"
 #include "cs_d3d11.h"
+#include "cs_prompt.h"
 #include "cs_dx11.h"
 #include "cs_diag.h"
 #include "cs_texture_pack.h"
@@ -155,6 +156,8 @@ typedef struct {
     ID3D11Texture2D *tex;
     ID3D11ShaderResourceView *srv;
     int pack_req;                 /* a hi-res replacement loading in the background (cs_pack_request) */
+    int prompt; unsigned prompt_gen;        /* a picture with buttons on it (cs_prompt_art.c); alt: with those of the device in use */
+    ID3D11ShaderResourceView *alt;
 } TexEnt;
 
 typedef struct { uint32_t key[12]; void *obj; } StateEnt;
@@ -844,6 +847,7 @@ static void release_texture(TexEnt *entry)
     entry->replacement_bytes = 0;
     SAFE_REL(entry->srv);
     SAFE_REL(entry->tex);
+    SAFE_REL(entry->alt);
 }
 
 /* A hi-res replacement as a texture, on the pack's loading thread (the device is free-threaded); the view is what it hands
@@ -885,6 +889,48 @@ static void pack_poll(TexEnt *e)
         ID3D11ShaderResourceView_GetResource(e->srv, (ID3D11Resource **)&e->tex);
         s_pack_bytes += im.bytes;
     }
+}
+
+/* The texture to draw with: one with buttons on it as the device in use has them. */
+static ID3D11ShaderResourceView *tex_show(TexEnt *e, const Nv2aTexture *t, int *use_mips)
+{
+    static uint32_t frame = ~0u; static unsigned gen;
+    pack_poll(e);
+    *use_mips = e->replacement_bytes != 0;
+    if (!e->prompt) return e->srv;
+    if (frame != s_frame) { frame = s_frame; gen = cs_prompt_frame(); }
+    if (e->prompt_gen != gen) {
+        size_t k, np = (size_t)t->width * t->height;
+        uint32_t *argb = malloc(np * 4);
+        PromptImage p;
+        e->prompt_gen = gen;
+        SAFE_REL(e->alt);
+        if (argb && nv2a_backend_decode_texture(t, argb)) {
+            if (tex_is_opaque_fmt(t->color)) for (k = 0; k < np; k++) argb[k] |= 0xFF000000u;
+            if (cs_prompt_make(e->prompt, argb, &p)) {
+                D3D11_TEXTURE2D_DESC td;
+                D3D11_SUBRESOURCE_DATA sd[16];
+                ID3D11Texture2D *tex = NULL;
+                unsigned w = p.w, h = p.h, n = 0, i;
+                uint32_t *px = p.px;
+                memset(&td, 0, sizeof td); memset(sd, 0, sizeof sd);
+                td.Width = w; td.Height = h; td.ArraySize = 1;
+                td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_IMMUTABLE;
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                while (px && n < 16) { sd[n].pSysMem = px; sd[n++].SysMemPitch = w * 4; px = cs_prompt_half(px, &w, &h); }
+                td.MipLevels = n;
+                if (n && SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, sd, &tex))) {
+                    ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)tex, NULL, &e->alt);
+                    SAFE_REL(tex);
+                }
+                for (i = 0; i < n; i++) free((void *)sd[i].pSysMem);
+            }
+        }
+        free(argb);
+    }
+    if (!e->alt) return e->srv;
+    *use_mips = 1;
+    return e->alt;
 }
 
 /* The texture's original dimensions still determine its guest UV units. */
@@ -933,9 +979,7 @@ static ID3D11ShaderResourceView *get_tex(const Nv2aTexture *t, int *opaque, int 
      * full hash under 32 KB) was ~9% of the executor thread. */
     if (e && e->verified == s_frame + 1) {
         e->used = s_tick;
-        pack_poll(e);
-        *use_mips = e->replacement_bytes != 0;
-        return e->srv;
+        return tex_show(e, t, use_mips);
     }
     sig = sample_sig(mem + t->offset, n);
     if (e) {
@@ -943,9 +987,7 @@ static ID3D11ShaderResourceView *get_tex(const Nv2aTexture *t, int *opaque, int 
         if (e->sig == sig) {
             if (hash_bytes(mem + t->offset, n) == e->hash) {
                 e->verified = s_frame + 1;
-                pack_poll(e);
-                *use_mips = e->replacement_bytes != 0;
-                return e->srv;
+                return tex_show(e, t, use_mips);
             }
         }
         free_i = (int)(e - s_tx);                                /* content changed: decode into the same slot */
@@ -1046,10 +1088,9 @@ static ID3D11ShaderResourceView *get_tex(const Nv2aTexture *t, int *opaque, int 
         ne->hash = hash_bytes(mem + t->offset, n); ne->sig = sig;
         ne->verified = s_frame + 1; ne->used = s_tick;
         ne->pack_req = req;
-        pack_poll(ne);                  /* already loaded (seen before): straight in */
-        *use_mips = ne->replacement_bytes != 0;
+        ne->prompt = cs_prompt_art_find(t->color, t->width, t->height, mem + t->offset, n); ne->prompt_gen = 0;
         st_decodes++;
-        return ne->srv;
+        return tex_show(ne, t, use_mips);    /* the pack's too, when it is loaded already (seen before) */
     }
 }
 
@@ -2411,7 +2452,21 @@ static ID3D11BlendState *s_blit_alpha;
 static ID3D11Texture2D *s_ov_tex;
 static ID3D11ShaderResourceView *s_ov_srv;
 static uint32_t *s_ov_buf;
-static int s_ov_valid;                  /* the overlay texture holds a frame to draw */
+static int s_ov_valid;                  /* the overlay texture holds a frame to draw: 1 in the middle of a wide picture, 2 over all of it */
+static int s_ov_w, s_ov_h;
+static int overlay_size(int w, int h)
+{
+    D3D11_TEXTURE2D_DESC td;
+    if (s_ov_srv && w == s_ov_w && h == s_ov_h) return 1;
+    SAFE_REL(s_ov_srv); SAFE_REL(s_ov_tex);
+    memset(&td, 0, sizeof td);
+    td.Width = (UINT)w; td.Height = (UINT)h; td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_ov_tex)))
+        ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_ov_tex, NULL, &s_ov_srv);
+    s_ov_w = w; s_ov_h = h;
+    return s_ov_srv != NULL;
+}
 static volatile LONG s_settings_dirty;
 
 static const char s_blit_hlsl[] =
@@ -2520,11 +2575,7 @@ static int blit_init(void)
     bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
     bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     ID3D11Device_CreateBlendState(s_dev, &bd, &s_blit_alpha);
-    memset(&td, 0, sizeof td);
-    td.Width = 640; td.Height = 480; td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    if (SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_ov_tex)))
-        ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_ov_tex, NULL, &s_ov_srv);
+    overlay_size(640, 480);
     s_ov_buf = (uint32_t *)malloc(640u * 480u * 4u);
     ok = s_blit_vs && s_blit_ps && s_blit_ps_a && s_blit_smp && s_blit_alpha && s_ov_srv && s_ov_buf;
     if (!ok) fprintf(stderr, "[CS-D3D11] presenter shaders failed; the window keeps the old path\n");
@@ -2642,7 +2693,7 @@ static void border_draw(const Rt *rt, D3D11_VIEWPORT vp)
     CsBorderPiece p[CS_BORDER_PIECES];
     unsigned ver;
     int i, n;
-    if ((s_ov_valid ? !rt || rt->wide : rt && rt->wide && rt->plain && rt->plain + 2 >= s_frame) && s_wide_k > 1.0f && !g_cs_settings.stretch) {      /* a movie, a menu picture with black sides */
+    if (!s_ov_valid && rt && rt->wide && rt->plain && rt->plain + 2 >= s_frame && s_wide_k > 1.0f && !g_cs_settings.stretch) {      /* a menu picture with black sides */
         vp.Width /= s_wide_k;
         vp.TopLeftX = ((float)s_bb_w - vp.Width) * 0.5f;
     }
@@ -2735,15 +2786,22 @@ static void present_frame(HWND h, uint32_t fb_va, int fresh)
         uint32_t n;
         for (n = 0; n < 640u * 480u; n++) s_ov_buf[n] = key;
         s_ov_valid = xbox_FramebufferComposeOverlay(s_ov_buf);
-        if (s_ov_valid) {
+        if (!s_ov_valid) cs_wide_film(NULL, 1.0f, NULL, NULL);
+        else {
+            int fw = 640, fh = 480;
+            const uint32_t *film;
             for (n = 0; n < 640u * 480u; n++)
                 s_ov_buf[n] = s_ov_buf[n] == key ? 0u : (s_ov_buf[n] | 0xFF000000u);
-            ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_ov_tex, 0, NULL, s_ov_buf, 640u * 4u, 0);
+            film = (!rt || rt->wide) && !g_cs_settings.stretch ? cs_wide_film(s_ov_buf, s_wide_k, &fw, &fh) : NULL;
+            s_ov_valid = film ? 2 : 1;
+            if (!film) { film = s_ov_buf; fw = 640; fh = 480; }
+            if (overlay_size(fw, fh)) ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_ov_tex, 0, NULL, film, (UINT)fw * 4u, 0);
+            else s_ov_valid = 0;
         }
     }
     if (s_ov_valid) {
         D3D11_VIEWPORT q = vp;   /* the movie overlay is 640x480: 4:3 in the middle of a wide picture */
-        if ((!rt || rt->wide) && !g_cs_settings.stretch) {
+        if (s_ov_valid != 2 && (!rt || rt->wide) && !g_cs_settings.stretch) {
             q.Width = vp.Width / s_wide_k;
             q.TopLeftX = vp.TopLeftX + (vp.Width - q.Width) * 0.5f;
         }

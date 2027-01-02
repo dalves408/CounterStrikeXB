@@ -11,6 +11,7 @@
 #include <string.h>
 #include <zlib.h>
 #include "cs_ui.h"
+#include "cs_lang.h"
 #include "cs_vk.h"
 #include "cs_d3d11.h"
 #include "manifest.h"
@@ -76,10 +77,10 @@ void port_move_ask(char *out, unsigned n)               /* F1 */
     int to = !(g && on_card(g));
     if (!port_android_sd() || !g) { snprintf(out, n, "There is no SD card in this device."); return; }
     if (cs_launch_match()) { snprintf(out, n, "Leave the match first, then choose this from the game's menu."); return; }
-    if (room(to) < MANIFEST_BYTES / 1e9 + 0.1) { snprintf(out, n, "There is not enough room %s: the game needs 1.7 GB, and %.1f GB is free.", to ? "on the SD card" : "on this device", room(to)); return; }
+    if (room(to) < MANIFEST_BYTES / 1e9 + 0.1) { snprintf(out, n, T("There is not enough room %s: the game needs 1.7 GB, and %.1f GB is free."), T(to ? "on the SD card" : "on this device"), room(to)); return; }
     if (!asked || GetTickCount() - asked > 15000) {
         asked = GetTickCount();
-        snprintf(out, n, "The game restarts and moves its files %s, which takes a few minutes. Press again to start.", to ? "to the SD card" : "back to this device");
+        snprintf(out, n, T("The game restarts and moves its files %s, which takes a few minutes. Press again to start."), T(to ? "to the SD card" : "back to this device"));
         return;
     }
     note("move.txt", 1);
@@ -358,9 +359,34 @@ static void *copy_thread(void *u)
  * runs again for every release: complete files stay, and --game= is left out when the player no longer has the copy. */
 static volatile int s_result = -1;
 static void *prepare_thread(void *u) { (void)u; s_result = import(s_src); return NULL; }
+static void prepare_say(double at, const char *what) { printf("progress %.4f %s\n", at, what); }
+/* The launcher's tick "Hi-res textures" (--fetch-hd-textures): the pack goes in the data folder, which updates leave alone,
+ * and what this step put there goes again with the tick off. */
+#define BY_LAUNCHER "texture_pack/recomplauncher.txt"
+static int prepare_textures(const char *data, int want, double lo)
+{
+    char p[1300], down[1200];
+    const char *why;
+    FILE *f;
+    snprintf(down, sizeof down, "%s/texture_download", data);
+    snprintf(p, sizeof p, "%s/" BY_LAUNCHER, data);
+    if (!want) {
+        port_rmtree(down);
+        if (!access(p, F_OK)) { snprintf(p, sizeof p, "%s/texture_pack", data); port_rmtree(p); }
+        return 0;
+    }
+    SDL_CreateDirectory(data);
+    why = texpack_install(data, data, down, prepare_say, lo, 0.99);
+    if (!why && (!(f = (fopen)(p, "w")) || fputs("Put here by the game's setup step. It is removed when Hi-res textures is turned off in RecompLauncher.\n", f) < 0 || fclose(f)))
+        why = "The texture pack could not be written.";
+    if (why) { printf("%s\nThe game itself is ready. Set up again to try once more, or turn Hi-res textures off and set up again to play without them.\n", why); return 10; }
+    port_rmtree(down);
+    return 0;
+}
 int port_prepare(int argc, char **argv)
 {
-    const char *out = NULL, *src = NULL;
+    const char *out = NULL, *src = NULL, *data = getenv("RECOMPLAUNCHER_DATA");
+    int hd = 0, todo;
     char parent[1100], *s;
     pthread_t t;
     int i;
@@ -368,19 +394,29 @@ int port_prepare(int argc, char **argv)
     for (i = 2; i < argc; i++) {
         if (!strncmp(argv[i], "--game=", 7)) src = argv[i] + 7;
         else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
+        else if (!strcmp(argv[i], "--fetch-hd-textures")) hd = 1;
     }
+    if (data && !*data) data = NULL;
+    if (hd && !data) { puts("RECOMPLAUNCHER_DATA is missing."); return 6; }
     if (!out || !*out) { puts("--out=<folder> is missing."); return 6; }
     snprintf(s_dest, sizeof s_dest, "%s", out);
     while (strlen(s_dest) > 1 && s_dest[strlen(s_dest) - 1] == '/') s_dest[strlen(s_dest) - 1] = 0;
-    if (port_import_complete(s_dest)) { puts("progress 1 Already set up"); return 0; }
+    todo = hd && !texpack_installed(data);
+    if (data && !hd) prepare_textures(data, 0, 0);
+    if (port_import_complete(s_dest)) {
+        if (!todo) { puts("progress 1 Already built"); return 0; }
+        if (!(i = prepare_textures(data, 1, 0.02))) puts("progress 1 The hi-res textures are ready");
+        return i;
+    }
     if (!src || !*src) { puts("The game files are not complete. Choose your disc image or folder again."); return 2; }
     snprintf(parent, sizeof parent, "%s", s_dest);
     if ((s = strrchr(parent, '/')) != NULL && s > parent) { *s = 0; SDL_CreateDirectory(parent); }
     puts("progress 0.02 Checking your copy of the game");
     snprintf(s_src, sizeof s_src, "%s", src);
     if (pthread_create(&t, NULL, prepare_thread, NULL)) return 6;
-    while (s_result < 0) { SDL_Delay(250); printf("progress %.3f Copying the game files\n", 0.05 + 0.9 * (double)s_done / (double)MANIFEST_BYTES); }
+    while (s_result < 0) { SDL_Delay(250); printf("progress %.3f Copying the game files\n", 0.05 + (todo ? 0.2 : 0.9) * (double)s_done / (double)MANIFEST_BYTES); }
     pthread_join(t, NULL);
+    if (!s_result && todo && (i = prepare_textures(data, 1, 0.25))) return i;
     if (!s_result) { puts("progress 1 The game files are ready"); return 0; }
     if (s_result < 6) printf("wrong-input game %s\n", WHY[s_result]);
     puts(WHY[s_result]);

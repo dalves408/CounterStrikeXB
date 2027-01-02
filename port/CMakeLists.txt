@@ -71,15 +71,15 @@ target_include_directories(game_code PRIVATE ${CS_INCLUDES})
 
 set(CS_SOURCES
     ${SRC}/recomp_manual.c ${SRC}/cs_gpu.c ${SRC}/cs_kernel.c ${SRC}/cs_account.c ${SRC}/cs_launch.c
-    ${SRC}/cs_settings.c ${SRC}/cs_overlay.c ${SRC}/cs_ui.c ${SRC}/cs_page.c ${SRC}/cs_options.c ${SRC}/cs_borders.c ${SRC}/cs_border_draw.c ${SRC}/cs_pad.c ${SRC}/cs_gyro.c ${SRC}/cs_keys.c ${SRC}/cs_content.c ${SRC}/cs_mouse.c ${SRC}/cs_bot.c
-    ${SRC}/cs_wide.c ${SRC}/cs_wide_art.c ${SRC}/cs_voice.c ${SRC}/cs_vsh_hlsl.c ${SRC}/cs_rc_hlsl.c
+    ${SRC}/cs_settings.c ${SRC}/cs_overlay.c ${SRC}/cs_ui.c ${SRC}/cs_page.c ${SRC}/cs_options.c ${SRC}/cs_lang.c ${SRC}/cs_borders.c ${SRC}/cs_border_draw.c ${SRC}/cs_pad.c ${SRC}/cs_gyro.c ${SRC}/cs_keys.c ${SRC}/cs_content.c ${SRC}/cs_mouse.c ${SRC}/cs_bot.c
+    ${SRC}/cs_wide.c ${SRC}/cs_wide_art.c ${SRC}/cs_prompt.c ${SRC}/cs_prompt_art.c ${SRC}/cs_voice.c ${SRC}/cs_vsh_hlsl.c ${SRC}/cs_rc_hlsl.c
     src/main_posix.c src/render_null.c src/diag_posix.c src/window.c
     src/share_none.c src/mouse.c src/touch.c src/firstrun_posix.c src/identity.c src/live.c
     ${SRC}/cs_vk.c ${SRC}/cs_texture_pack.c ${SRC}/vk/vk_core.c ${SRC}/vk/vk_bc.c ${SRC}/vk/vk_cache.c ${SRC}/vk/vk_output.c
     src/win_extra.c src/user.c src/gdi.c src/proc.c)
 option(CS_TEST_BOT "Test build with the bot (src/cs_bot.c)" OFF)
 if(CS_TEST_BOT)
-    set_property(SOURCE ${SRC}/cs_bot.c ${SRC}/recomp_manual.c ${SRC}/cs_overlay.c APPEND PROPERTY COMPILE_DEFINITIONS CS_TEST_BOT)
+    set_property(SOURCE ${SRC}/cs_bot.c ${SRC}/cs_mouse.c ${SRC}/recomp_manual.c ${SRC}/cs_overlay.c APPEND PROPERTY COMPILE_DEFINITIONS CS_TEST_BOT)
 endif()
 # HLSL to SPIR-V: the system's glslang. Apart from the rest, whose 16-bit wchar_t C++'s library does not have.
 find_path(GLSLANG_INC glslang/Public/ShaderLang.h REQUIRED)

@@ -7,6 +7,7 @@
 #include <string.h>
 #include "cs_options.h"
 #include "cs_borders.h"
+#include "cs_lang.h"
 #include "cs_render.h"
 
 const int CS_SET_RATE_HZ[CS_SET_RATES] = { 30, 60, 72 };
@@ -179,12 +180,78 @@ int cs_settings_save(const CsSettings *s)
     return ok;
 }
 
+int cs_hdd_key_put(const char *key)
+{
+    char p[MAX_PATH], ini[MAX_PATH], old[80] = "";
+    int ok = 1;
+    if (!cs_settings_path("hdd_key.ini", p, sizeof p, 1) || !cs_settings_path("settings.ini", ini, sizeof ini, 1)) return 0;
+    if (key) {
+        ok = WritePrivateProfileStringA("insignia", "hdd_key", key, p) != 0;
+#ifndef _WIN32
+        { extern int chmod(const char *, unsigned); chmod(p, 0600); }
+#endif
+    } else if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) ok = DeleteFileA(p) != 0;
+    if (ok) {
+        GetPrivateProfileStringA("insignia", "hdd_key", "", old, sizeof old, ini);
+        if (old[0]) ok = WritePrivateProfileStringA("insignia", "hdd_key", NULL, ini) != 0;
+        SecureZeroMemory(old, sizeof old);
+    }
+    return ok;
+}
+int cs_hdd_key_get(char *out, unsigned n)
+{
+    char p[MAX_PATH];
+    out[0] = 0;
+    if (cs_settings_path("hdd_key.ini", p, sizeof p, 0)) GetPrivateProfileStringA("insignia", "hdd_key", "", out, n, p);
+    if (!out[0] && cs_settings_path("settings.ini", p, sizeof p, 0)) {
+        GetPrivateProfileStringA("insignia", "hdd_key", "", out, n, p);
+        if (out[0]) cs_hdd_key_put(out);
+    }
+    return out[0] != 0;
+}
+
+/* The game's caches (55 MB of pictures it unpacks from the disc's files) go in the data folder's cache folder, which save
+ * backups leave out, not among the saves where they were up to 1.0.7. Only for saves in their usual place. */
+static void cache_folder(void)
+{
+    static const char *const SUB[] = { "Cache", "TitleCache" };
+    const char *saves = getenv("CS_SAVE_ROOT");
+    char usual[MAX_PATH], dir[MAX_PATH], from[MAX_PATH + 16], to[MAX_PATH + 16];
+    size_t k;
+    int i;
+    if (getenv("RECOMP_CACHE_DIR") || !saves || !cs_settings_path("SaveData", usual, sizeof usual, 0) ||
+        !cs_settings_path("cache", dir, sizeof dir, 0) || strlen(dir) > MAX_PATH - 100) return;
+    for (k = 0; usual[k] && (usual[k] == saves[k] || ((usual[k] == '/' || usual[k] == '\\') && (saves[k] == '/' || saves[k] == '\\'))); k++) {}
+    if (usual[k] || saves[k]) return;
+    CreateDirectoryA(dir, NULL);
+    for (i = 0; i < 2; i++) {
+        snprintf(from, sizeof from, "%s/%s", usual, SUB[i]);
+        snprintf(to, sizeof to, "%s/%s", dir, SUB[i]);
+        if (GetFileAttributesA(from) != INVALID_FILE_ATTRIBUTES && GetFileAttributesA(to) == INVALID_FILE_ATTRIBUTES)
+            MoveFileExA(from, to, 0);
+    }
+    _putenv_s("RECOMP_CACHE_DIR", dir);
+}
+
 void cs_settings_startup(void)
 {
     char path[MAX_PATH];
+    cache_folder();
     cs_settings_load(&g_cs_settings);
     cs_settings_mark_seen();
     /* _putenv_s: the toolkit reads these with getenv, the CRT's own copy. */
+    {   /* always: a copy this one starts (the next map) has this one's environment. CS_LANGUAGE: for tests */
+        const char *e = getenv("CS_LANGUAGE"), *first = getenv("CS_LANGUAGE_GAME");
+        char n[8];
+        int l = e ? atoi(e) : g_cs_settings.language;
+        cs_lang_set(l);
+        /* The game itself keeps the language it was started in through its restarts (one for every match): it has unpacked
+         * some pictures in that one, and a match half in the new language is worse than "at the next start". */
+        if (first) l = atoi(first);
+        else { snprintf(n, sizeof n, "%d", l); _putenv_s("CS_LANGUAGE_GAME", n); }
+        snprintf(n, sizeof n, "%d", cs_lang_xbox(l));
+        _putenv_s("RECOMP_XC_LANGUAGE", n);
+    }
     /* RecompLauncher's Big Picture mode (RECOMPLAUNCHER_MODE=bigpicture) always
      * starts fullscreen, whatever the setting says; the setting itself is left alone. */
     {
@@ -202,18 +269,15 @@ void cs_settings_startup(void)
         _putenv_s("RECOMP_KEYMAP", path);
     /* Xbox Live (Insignia) identity: the player's own console's EEPROM, copied
      * to eeprom.bin in the data folder (the configurator does it), and the
-     * console's hard-drive key, [insignia] hdd_key= in settings.ini. The
+     * console's hard-drive key, [insignia] hdd_key= in hdd_key.ini. The
      * toolkit's console_id.c checks and uses them; neither is ever logged. */
     if (!getenv("RECOMP_XBOX_EEPROM") && cs_settings_path("eeprom.bin", path, sizeof path, 0)
         && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES)
         _putenv_s("RECOMP_XBOX_EEPROM", path);
     if (!getenv("RECOMP_XBOX_HDKEY")) {
-        char ini[MAX_PATH], key[80];
-        if (cs_settings_path("settings.ini", ini, sizeof ini, 0)) {
-            GetPrivateProfileStringA("insignia", "hdd_key", "", key, sizeof key, ini);
-            if (key[0]) _putenv_s("RECOMP_XBOX_HDKEY", key);
-            SecureZeroMemory(key, sizeof key);
-        }
+        char key[80];
+        if (cs_hdd_key_get(key, sizeof key)) _putenv_s("RECOMP_XBOX_HDKEY", key);
+        SecureZeroMemory(key, sizeof key);
     }
     /* [input] other_controllers: every controller comes through SDL3 (toolkit
      * sdl3_pads.c). 1, the default, is automatic: a pad Steam Input or

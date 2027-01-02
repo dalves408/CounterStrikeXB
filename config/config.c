@@ -17,6 +17,7 @@
 #include "cs_page.h"
 #include "cs_borders.h"
 #include "cs_ui.h"
+#include "cs_lang.h"
 
 static HWND s_main;
 static float s_scale = 1.0f;
@@ -47,11 +48,25 @@ static const char *page_text(CsPage *p, const CsOption *o, int k)
     float a;
     if (!cs_option_is(o, "widescreen") || o->choice[k].value != 1) return NULL;
     a = cs_settings_wide_aspect(p->set, NULL);
-    snprintf(buf, sizeof buf, "Your screen (%s)", cs_settings_aspect_name(a));
+    snprintf(buf, sizeof buf, T("Your screen (%s)"), cs_settings_aspect_name(a));
     return buf;
 }
 static void dirty(void) { s_dirty = 1; s_page.button[B_SAVE] = "Save *"; }
-static void page_put(CsPage *p, const CsOption *o, int k) { cs_option_put(p->set, o, o->choice[k].value); dirty(); }
+#ifdef _WIN32
+static void title(void)                         /* the window's, in the language chosen */
+{
+    WCHAR w[80];
+    if (MultiByteToWideChar(CP_UTF8, 0, T("Counter-Strike - Settings"), -1, w, 80)) SendMessageW(s_main, WM_SETTEXT, 0, (LPARAM)w);
+}
+#else
+static void title(void) { }
+#endif
+static void page_put(CsPage *p, const CsOption *o, int k)
+{
+    cs_option_put(p->set, o, o->choice[k].value);
+    dirty();
+    if (cs_option_is(o, "language")) { cs_lang_set(p->set->language); title(); }
+}
 static void page_keys(CsPage *p) { (void)p; dirty(); }
 static void page_act(CsPage *p, const CsOption *o)
 {
@@ -84,7 +99,7 @@ static void do_reset(void)                      /* this tab's settings */
 static int do_save(void)
 {
     if (!cs_settings_save(&s_set) || !cs_keys_save(&s_keys)) {
-        MessageBoxA(s_main, "The settings could not be saved.", "Counter-Strike", MB_ICONERROR);
+        csui_message(s_main, "The settings could not be saved.", MB_ICONERROR);
         return 0;
     }
     s_dirty = 0;
@@ -200,7 +215,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     case WM_CLOSE:
         if (s_dirty) {
-            int r = MessageBoxA(h, "Save your changes before closing?", "Counter-Strike", MB_YESNOCANCEL | MB_ICONQUESTION);
+            int r = csui_message(h, "Save your changes before closing?", MB_YESNOCANCEL | MB_ICONQUESTION);
             if (r == IDCANCEL) return 0;
             if (r == IDYES && !do_save()) return 0;
         }
@@ -222,13 +237,14 @@ int port_config_main(void)
     MSG msg;
     csui_light(SDL_GetSystemTheme() != SDL_SYSTEM_THEME_DARK);
     cs_settings_load(&s_set);
+    cs_lang_set(s_set.language);
     cs_keys_load(&s_keys);
     page_open();
     memset(&wc, 0, sizeof wc);
     wc.lpfnWndProc = wndproc;
     wc.lpszClassName = "CounterStrikeXBConfig";
     RegisterClassA(&wc);
-    CreateWindowExA(0, wc.lpszClassName, "Counter-Strike XB Settings", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 960, 640, NULL, NULL, NULL, NULL);
+    CreateWindowExA(0, wc.lpszClassName, T("Counter-Strike XB Settings"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 960, 640, NULL, NULL, NULL, NULL);
     while (GetMessageA(&msg, NULL, 0, 0) > 0) ;
     return 0;
 }
@@ -274,6 +290,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
                     work.left + ((work.right - work.left) - (r.right - r.left)) / 2,
                     work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2,
                     r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+    cs_lang_set(s_set.language);
+    title();
     ShowWindow(s_main, show);
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);

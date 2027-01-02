@@ -1,7 +1,7 @@
 {
     "xboxrecomp":  {
                        "url":  "https://github.com/sp00nznet/xboxrecomp.git",
-                       "commit":  "0063206566a1235f7303d9e0b3e09014cd5e9c6d",
+                       "commit":  "70e884ba77914b657cca428f1ed29b8398249bc8",
                        "base_commit":  "343b6d8901723b37ce568b2418c5df4e1fe1d223",
                        "tag":  "v0.17.0",
                        "local_patches":  [
@@ -69,7 +69,10 @@
                                              "patches/xboxrecomp/0062-apu-recomp-a-straight-3D-sound-filter-registers-at-n.patch",
                                              "patches/xboxrecomp/0063-gpu-apu-recomp-whole-runs-of-indices-and-vertices-at.patch",
                                              "patches/xboxrecomp/0064-usb-gpu-interrupt-registers-safe-between-threads-the.patch",
-                                             "patches/xboxrecomp/0065-kernel-apu-the-heap-search-skips-empty-slots-so-soun.patch"
+                                             "patches/xboxrecomp/0065-kernel-apu-the-heap-search-skips-empty-slots-so-soun.patch",
+                                             "patches/xboxrecomp/0066-Controller-type-of-a-port-and-the-console-language-f.patch",
+                                             "patches/xboxrecomp/0067-Caches-outside-the-save-folder-and-controllers-only-.patch",
+                                             "patches/xboxrecomp/0068-The-frame-rate-in-the-log-by-the-real-clock.patch"
                                          ],
                        "patch_identity":  "CounterStrikeXB2 \u003ccs2@local\u003e 2026-11-11T06:00:00-08:00",
                        "path":  "tools/xboxrecomp",

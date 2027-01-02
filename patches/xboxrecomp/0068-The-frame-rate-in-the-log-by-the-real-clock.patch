@@ -1,0 +1,25 @@
+From 70e884ba77914b657cca428f1ed29b8398249bc8 Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] The frame rate in the log by the real clock
+
+---
+ src/kernel/nv2a_pb_exec.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index 4b4d5db..f067a60 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -5714,7 +5714,7 @@ void nv2a_pb_exec_report(void)
+         /* Frames per second of guest time, from flips between reports. */
+         static uint32_t last_flips;
+         static unsigned long last_ms;
+-        unsigned long now = (unsigned long)(clock() * 1000.0 / CLOCKS_PER_SEC);
++        unsigned long now = (unsigned long)(xbox_HostNowNs() / 1000000u);   /* not clock(): off Windows that is processor time, of all threads */
+         if (last_ms && now > last_ms)
+             fprintf(stderr, "[GPU] %.2f fps (%u flips)%c",
+                     (s_gpu.flips - last_flips) * 1000.0 / (now - last_ms),
+-- 
+2.56.1.windows.1
+

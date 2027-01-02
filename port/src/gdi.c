@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <dirent.h>
 #include "port_gdi.h"
+#include "hangul_font.h"
 
 enum { O_PEN = 1, O_BRUSH, O_FONT, O_BITMAP, O_RGN, O_ICON };
 typedef struct { int kind, stock; } Obj;
@@ -613,6 +614,7 @@ BOOL DrawIconEx(HDC h, int x, int y, HICON i, int w, int hh, UINT step, HBRUSH b
 /* ---- TrueType ---- */
 typedef struct { uint8_t *d; size_t n; uint32_t glyf, loca, hmtx, cmap; int nh, ng, locl, cfmt; float em, cap, lower, upper; } Face;
 static Face s_face[2];                                                      /* regular, bold (the same as regular if there is none) */
+static Face s_hangul;                                                       /* Korean, for the systems without (hangul_font.h) */
 static int s_real_bold;
 static pthread_once_t s_font_once = PTHREAD_ONCE_INIT;
 
@@ -709,15 +711,23 @@ static void glyph(const Face *f, int g, const Mat *m, Shape *s, int depth)
         free(fl);
     }
 }
+static int face_read(Face *f);
 static int face_load(Face *f, const char *path)
 {
     FILE *fp = (fopen)(path, "rb");
-    long n; int i, nt; uint32_t head = 0, hhea = 0, maxp = 0, cm = 0, c;
+    long n;
     if (!fp) return 0;
     memset(f, 0, sizeof *f);
     fseek(fp, 0, SEEK_END); n = ftell(fp); fseek(fp, 0, SEEK_SET);
     if (n < 1000 || n > (40 << 20) || !(f->d = (uint8_t *)malloc((size_t)n)) || fread(f->d, 1, (size_t)n, fp) != (size_t)n) { fclose(fp); free(f->d); f->d = NULL; return 0; }
     fclose(fp); f->n = (size_t)n;
+    if (face_read(f)) return 1;
+    free(f->d); memset(f, 0, sizeof *f);
+    return 0;
+}
+static int face_read(Face *f)
+{
+    int i, nt; uint32_t head = 0, hhea = 0, maxp = 0, cm = 0, c;
     for (i = 0, nt = (int)u16(f, 4); i < nt; i++) {
         uint32_t t = u32(f, 12 + (size_t)i * 16), o = u32(f, 20 + (size_t)i * 16);
         if (t == 0x68656164) head = o; else if (t == 0x68686561) hhea = o; else if (t == 0x6D617870) maxp = o; else if (t == 0x636D6170) cm = o;
@@ -741,7 +751,6 @@ static int face_load(Face *f, const char *path)
     }
     return 1;
 bad:
-    free(f->d); memset(f, 0, sizeof *f);
     return 0;
 }
 static const char *const WANT[2][12] = {
@@ -774,11 +783,13 @@ static void fonts_open(void)
     if (!ok) { fprintf(stderr, "[UI] no TrueType font found: the menus have no text (CS_FONT=<file.ttf> names one)\n"); return; }
     s_real_bold = (b && face_load(&s_face[1], b)) || (s_hit[1][0] && face_load(&s_face[1], s_hit[1]));
     if (!s_real_bold) s_face[1] = s_face[0];
+    s_hangul.d = (uint8_t *)(uintptr_t)HANGUL_FONT; s_hangul.n = sizeof HANGUL_FONT;
+    if (!face_read(&s_hangul)) memset(&s_hangul, 0, sizeof s_hangul);
     fprintf(stderr, "[UI] fonts: %s, bold %s\n", e ? e : s_hit[0][0] ? s_hit[0] : s_any, s_real_bold ? (b ? b : s_hit[1]) : "made from it");
 }
 
 /* The Windows fonts the menus were laid out with: Bahnschrift (text) and Impact (headings). In ems. */
-typedef struct { const Face *f; float sx, sy, asc, h, bold, slant; } Look;
+typedef struct { const Face *f; float sx, sy, asc, h, bold, slant, ko; } Look;      /* ko: an em of the Korean letters, less than 0: heavier ones */
 static Look look(const Font *t)
 {
     Look l; float px = (float)t->px;
@@ -791,6 +802,7 @@ static Look look(const Font *t)
         if (l.sx > l.sy * 1.05f) l.sx = l.sy * 1.05f;
     }
     l.sx *= px; l.sy *= px; l.asc *= px; l.h = ceilf(l.h * px); l.bold *= px; l.slant = t->italic ? 0.2f : 0;
+    l.ko = px * (t->bold || t->heavy ? -0.92f : 0.92f);
     return l;
 }
 HFONT CreateFontA(int h, int w, int esc, int ori, int weight, DWORD it, DWORD ul, DWORD so, DWORD cs, DWORD op, DWORD cp, DWORD q, DWORD pf, LPCSTR face)
@@ -821,11 +833,13 @@ static uint32_t next_char(const char **s, const char *e)                    /* U
     (*s)++;
     return c;
 }
+static int hangul(const Look *l, uint32_t c) { return c >= 0x1100 && s_hangul.d && !glyph_of(l->f, c) ? glyph_of(&s_hangul, c) : 0; }
 static float char_w(const Look *l, uint32_t c, int extra)
 {
     int g;
     if (!l->f || !l->f->d) return 0;
     if (c < 32) return 0;
+    if ((g = hangul(l, c)) != 0) return advance(&s_hangul, g) * fabsf(l->ko) + (float)extra;
     g = glyph_of(l->f, c);
     if (!g && c > 127) g = glyph_of(l->f, '?');
     return advance(l->f, g) * l->sx + l->bold + (float)extra;
@@ -839,16 +853,32 @@ static float text_w(const Look *l, const char *s, int n, int extra)
 static void text_at(DC *d, const Look *l, float x, float base, const char *s, int n)
 {
     const char *e = s + n;
-    Shape own = { 0 }, *t = d->in_path ? &d->path : &own;
+    Shape own = { 0 }, ko = { 0 }, *t = d->in_path ? &d->path : &own;
     if (!l->f || !l->f->d) return;
     while (s < e) {
-        uint32_t c = next_char(&s, e); int g = glyph_of(l->f, c);
+        uint32_t c = next_char(&s, e); int k = hangul(l, c), g = k ? 0 : glyph_of(l->f, c);
         Mat m = { l->sx / l->f->em, 0, l->sy * l->slant / l->f->em, -l->sy / l->f->em, x + l->bold / 2, base };
+        if (k) {
+            float z = fabsf(l->ko) / s_hangul.em;
+            Mat n = { z, 0, z * l->slant, -z, x, base };
+            glyph(&s_hangul, k, &n, d->in_path ? t : &ko, 0);
+            x += char_w(l, c, d->s.extra);
+            continue;
+        }
         if (!g && c > 127) g = glyph_of(l->f, '?');
         if (c >= 32) glyph(l->f, g, &m, t, 0);
         x += char_w(l, c, d->s.extra);
     }
     if (d->in_path) return;
+    if (ko.n) {
+        if (l->ko < 0) {
+            Shape o = { 0 }; int c, k = 0;
+            for (c = 0; c < ko.c; c++) { int b = k; for (; k < ko.end[c]; k++) seg(&o, ko.p[k], ko.p[k + 1 < ko.end[c] ? k + 1 : b], -l->ko * 0.035f); }
+            paint(d, &o, WINDING, d->s.text); sh_free(&o);
+        }
+        paint(d, &ko, WINDING, d->s.text);
+    }
+    sh_free(&ko);
     if (l->bold > 0) {                                                      /* heavier: the letters and a line round them */
         Shape o = { 0 }; int c, k = 0;
         for (c = 0; c < own.c; c++) { int b = k; for (; k < own.end[c]; k++) seg(&o, own.p[k], own.p[k + 1 < own.end[c] ? k + 1 : b], l->bold); }

@@ -24,7 +24,11 @@ public class RestartActivity extends Activity {
         h.post(new Runnable() {
             private int n;
             public void run() {
-                if (pid > 1 && n++ < 200 && alive(pid)) { h.postDelayed(this, 25); return; }
+                if (pid > 1 && n++ < 240 && alive(pid)) {
+                    if (n == 200) android.os.Process.killProcess(pid);      /* it hangs: else the start below would only show it again */
+                    h.postDelayed(this, 25);
+                    return;
+                }
                 startActivity(new Intent(RestartActivity.this, GameActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
                 finish();

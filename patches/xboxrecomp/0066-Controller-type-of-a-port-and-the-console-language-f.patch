@@ -1,0 +1,99 @@
+From 219a16e3b54ce38ed7b37c615846a42ad600fc7b Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] Controller type of a port, and the console language from a
+ setting
+
+---
+ src/input/sdl3_pads.c    | 19 ++++++++++++++++++-
+ src/input/sdl3_pads.h    |  4 ++++
+ src/kernel/kernel_xbox.c |  6 ++++--
+ 3 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/src/input/sdl3_pads.c b/src/input/sdl3_pads.c
+index fa20de3..9a77db7 100644
+--- a/src/input/sdl3_pads.c
++++ b/src/input/sdl3_pads.c
+@@ -43,6 +43,7 @@ typedef struct {
+     SDL_JoystickID id;
+     SDL_Gamepad *pad;
+     int port;                   /* 0-3, or -1 while every port is taken */
++    int type;                   /* SDL_GamepadType */
+     int xbox;                   /* an Xbox pad, or a virtual one */
+     XINPUT_STATE st;
+     WORD rumble_lo, rumble_hi;  /* asked for */
+@@ -245,7 +246,8 @@ static void rescan(void)
+         s_pads[i].pad = g;
+         s_pads[i].port = -1;
+         s_pads[i].mirror = -1;
+-        s_pads[i].xbox = is_xbox(p_GetGamepadType(g));
++        s_pads[i].type = (int)p_GetGamepadType(g);
++        s_pads[i].xbox = is_xbox((SDL_GamepadType)s_pads[i].type);
+         LeaveCriticalSection(&s_lock);
+         fprintf(stderr, "  [INPUT] controller: %s\n", p_GetGamepadName(g) ? p_GetGamepadName(g) : "unnamed");
+     }
+@@ -402,6 +404,21 @@ int sdl3pads_get(DWORD port, XINPUT_STATE *out)
+     return ok;
+ }
+ 
++int sdl3pads_type(DWORD port)
++{
++    Pad *p;
++    int i, type = 0;
++    if (!s_running || port >= MAX_PORTS) return 0;
++    EnterCriticalSection(&s_lock);
++    if ((p = pad_on(port)) != NULL) {
++        type = p->type;
++        for (i = 0; i < MAX_SDL; i++)               /* a virtual Xbox pad: what the player holds is the one behind it */
++            if (s_pads[i].pad && s_pads[i].mirror == (int)(p - s_pads)) type = s_pads[i].type;
++    }
++    LeaveCriticalSection(&s_lock);
++    return type;
++}
++
+ int sdl3pads_rumble(DWORD port, WORD lo, WORD hi)
+ {
+     Pad *p;
+diff --git a/src/input/sdl3_pads.h b/src/input/sdl3_pads.h
+index 186d64c..16fce37 100644
+--- a/src/input/sdl3_pads.h
++++ b/src/input/sdl3_pads.h
+@@ -19,6 +19,9 @@
+ void sdl3pads_start(void);
+ /* 1 and the pad's state when a controller has this port. */
+ int sdl3pads_get(DWORD port, XINPUT_STATE *out);
++/* What kind of controller has the port (SDL_GamepadType); 0: none. For a virtual Xbox pad whose original is known, the
++ * original's. */
++int sdl3pads_type(DWORD port);
+ /* 1 when a controller has this port (its motors are set). */
+ int sdl3pads_rumble(DWORD port, WORD lo, WORD hi);
+ /* A program with controls on its screen (Android): adds what they hold to the first controller's state, for every read of
+@@ -35,6 +38,7 @@ extern volatile int xbox_rumble_off;
+ #define sdl3pads_start() ((void)0)
+ #define sdl3pads_get(port, out) 0
+ #define sdl3pads_rumble(port, lo, hi) 0
++#define sdl3pads_type(port) 0
+ #endif
+ 
+ #endif
+diff --git a/src/kernel/kernel_xbox.c b/src/kernel/kernel_xbox.c
+index f453090..4b3d989 100644
+--- a/src/kernel/kernel_xbox.c
++++ b/src/kernel/kernel_xbox.c
+@@ -217,9 +217,11 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
+ 
+     switch (ValueIndex) {
+     case XC_LANGUAGE:
+-        /* English = 1 */
++        /* English 1, Japanese 2, German 3, French 4, Spanish 5, Italian 6, Korean 7, Chinese 8, Portuguese 9 */
+         if (ValueLength >= sizeof(ULONG)) {
+-            *(PULONG)Value = 1;
++            const char *lang = getenv("RECOMP_XC_LANGUAGE");
++            int n = lang ? atoi(lang) : 1;
++            *(PULONG)Value = (ULONG)(n >= 1 && n <= 9 ? n : 1);
+             if (Type) *Type = 4; /* REG_DWORD */
+             if (ResultLength) *ResultLength = sizeof(ULONG);
+         }
+-- 
+2.56.1.windows.1
+

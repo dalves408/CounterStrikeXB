@@ -7,8 +7,9 @@
  * each of the two layouts, the corner it belongs to, how far from it in button sizes, and its size. Controls can be
  * taken away and put back; some (the d-pad's radio messages, fast look) are away at first.
  *
- * With a controller there they start hidden; a touch brings them, a press on the controller hides them again (F1,
- * Touch controls). CS_TOUCH=1 shows them always, 0 never. (From the Auto Modellista and MvC2 ports.) */
+ * The gear at the top opens the settings. With a controller there the controls start hidden: the first touch brings the
+ * gear alone for a few seconds, one more touch beside it the rest, and a press on the controller hides them again. Turned
+ * off (F1, Touch controls), a touch still brings the gear. CS_TOUCH=1 shows them always, 0 never. (From the Auto Modellista and MvC2 ports.) */
 #include <windows.h>
 #include <math.h>
 #include <pthread.h>
@@ -22,6 +23,7 @@
 #include "cs_pad.h"
 #include "cs_settings.h"
 #include "cs_ui.h"
+#include "cs_lang.h"
 
 enum { STICK, KNOB, FIRE, JUMP, CROUCH, ALT, RELOAD, SWAP, NADE, BUY, DROP, UP, DOWN, LEFT, RIGHT, BA, BB, BX, BY, TL, TR, SCORE, START, MENU, TALK, FAST, N };
 enum { LT = 0x10000, RT = 0x20000 };
@@ -37,7 +39,7 @@ static const struct { const char *name; unsigned press; unsigned color; } K[N] =
     [LEFT] = { "<", XINPUT_GAMEPAD_DPAD_LEFT, 0xEBEEFA }, [RIGHT] = { ">", XINPUT_GAMEPAD_DPAD_RIGHT, 0xEBEEFA },
     [BA] = { "A", XINPUT_GAMEPAD_A, 0x7CD67C }, [BB] = { "B", XINPUT_GAMEPAD_B, 0xF08080 }, [BX] = { "X", XINPUT_GAMEPAD_X, 0x86B4F8 }, [BY] = { "Y", XINPUT_GAMEPAD_Y, 0xF4D860 },
     [TL] = { "L", LT, 0xEBEEFA }, [TR] = { "R", RT, 0xEBEEFA },
-    [SCORE] = { "BACK", XINPUT_GAMEPAD_BACK, 0xEBEEFA }, [START] = { "START", XINPUT_GAMEPAD_START, 0xEBEEFA }, [MENU] = { "F1", 0, 0xE2C62A },
+    [SCORE] = { "BACK", XINPUT_GAMEPAD_BACK, 0xEBEEFA }, [START] = { "START", XINPUT_GAMEPAD_START, 0xEBEEFA }, [MENU] = { "", 0, 0xE2C62A },
     [TALK] = { "TALK", 0, 0x7CD67C }, [FAST] = { "FAST", XINPUT_GAMEPAD_RIGHT_THUMB, 0xEBEEFA },
 };
 /* Clear of the game's own: the radar at the top left, the money and ammunition at the bottom.
@@ -66,6 +68,7 @@ static float s_x[N], s_y[N], s_r[N], s_u;
 /* The layouts: 0 playing, 1 menus. */
 typedef struct { signed char sx, sy; unsigned char on; float x, y; int size; } Spot;
 static Spot s_lay[2][N];
+static int s_there; static Uint64 s_gear_at;    /* a controller is there; when a touch brought the gear alone, 0 away */
 static int s_edit, s_elay, s_echo = -1, s_eadd, s_scale;  /* editing: which layout, the chosen control, the list of those taken away */
 static uint64_t s_efinger; static float s_egx, s_egy; static int s_emoving;
 static Spot s_before[2][N];
@@ -170,6 +173,10 @@ static int under(float x, float y)
     }
     return best;
 }
+
+/* The gear is the only thing there, for now. */
+#define GEAR_TIME 5000000000ull
+static int gear_alone(void) { return !s_edit && s_gear_at && (s_show <= 0 || g_cs_settings.touch == 2) && SDL_GetTicksNS() - s_gear_at < GEAR_TIME; }
 
 static void again(void)                         /* what the fingers hold */
 {
@@ -313,7 +320,7 @@ static uint32_t *panel_paint(int w, int h)
     else {
         SetRect(&s_eb[E_LESS], 290, 54, 340, 90); SetRect(&s_eb[E_MORE], 350, 54, 400, 90);
         if (s_echo != MENU) SetRect(&s_eb[E_AWAY], 420, 54, 540, 90);
-        snprintf(s, sizeof s, "%s  %d%%", s_echo == STICK ? "Stick" : s_echo >= UP && s_echo <= RIGHT ? "D-pad" : K[s_echo].name, s_lay[s_elay][s_echo].size);
+        snprintf(s, sizeof s, "%s  %d%%", s_echo == STICK ? T("Stick") : s_echo >= UP && s_echo <= RIGHT ? "D-pad" : s_echo == MENU ? T("Settings") : K[s_echo].name, s_lay[s_elay][s_echo].size);
         R(20, 54, 280, 90); csui_text(dc, f.body, CSUI_WHITE, &r, s, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
     SetRect(&s_eb[E_ADD], 20, 102, 110, 136); SetRect(&s_eb[E_RESET], 120, 102, 220, 136); SetRect(&s_eb[E_CANCEL], 310, 102, 420, 136); SetRect(&s_eb[E_DONE], 430, 102, 540, 136);
@@ -331,10 +338,20 @@ int port_touch_event(const SDL_Event *e, int w, int h)
 {
     float x = e->tfinger.x * (float)w, y = e->tfinger.y * (float)h;
     int i, r = 1;
-    if (w <= 0 || h <= 0 || (!s_edit && (s_force == 0 || g_cs_settings.touch == 2))) return 0;
+    if (w <= 0 || h <= 0 || (!s_edit && s_force == 0)) return 0;
     pthread_mutex_lock(&s_mx);
     place(w, h);
     if (s_edit) { edit_event((int)e->type, e->tfinger.fingerID, x, y); pthread_mutex_unlock(&s_mx); return 1; }
+    if (g_cs_settings.touch == 2 || (s_show <= 0 && s_there)) {         /* the gear first, by itself */
+        if (e->type == SDL_EVENT_FINGER_DOWN) {
+            int was = gear_alone();
+            if (was && hypotf(x - s_x[MENU], y - s_y[MENU]) < s_r[MENU] * 1.5f) { s_gear_at = 0; r = 2; }
+            else if (was && g_cs_settings.touch != 2) { s_gear_at = 0; s_show = s_used = 1; s_touch_at = SDL_GetTicksNS(); }
+            else s_gear_at = SDL_GetTicksNS();
+        }
+        pthread_mutex_unlock(&s_mx);
+        return r;
+    }
     s_touch_at = SDL_GetTicksNS();
     for (i = 0; i < 10 && !(s_f[i].on && s_f[i].id == e->tfinger.fingerID); i++) ;
     if (e->type == SDL_EVENT_FINGER_DOWN) {
@@ -388,6 +405,7 @@ static int merge(void *pad, int there_)
     XINPUT_GAMEPAD *g = (XINPUT_GAMEPAD *)pad;
     int i, on;
     if (s_edit) return 1;
+    s_there = there_;
     if (g_cs_settings.touch == 2 || s_force == 0) { s_show = 0; return 0; }
     pthread_mutex_lock(&s_mx);
     if (there_ && (g->wButtons || g->bLeftTrigger > 60 || g->bRightTrigger > 60 || abs(g->sThumbLX) > 16000 || abs(g->sThumbLY) > 16000 || abs(g->sThumbRX) > 16000 || abs(g->sThumbRY) > 16000)) s_pad_at = SDL_GetTicksNS();
@@ -431,7 +449,7 @@ static uint32_t *paint(int size, int k, int on)
     CsUiFonts f;
     RECT r;
     float R = (float)size / 2 - 1, ring = R * 0.07f < 1.5f ? 1.5f : R * 0.07f, cr = (float)(K[k].color >> 16 & 255), cg = (float)(K[k].color >> 8 & 255), cb = (float)(K[k].color & 255);
-    int x, y, arrow = k >= UP && k <= RIGHT;
+    int x, y, arrow = k >= UP && k <= RIGHT, gear = k == MENU;
     if (!o) return NULL;
     memset(&bi, 0, sizeof bi);
     bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = size; bi.bmiHeader.biHeight = -size; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
@@ -454,6 +472,15 @@ static uint32_t *paint(int size, int k, int on)
             float fw = k == UP ? -py : k == DOWN ? py : k == LEFT ? -px : px, s = fabsf(k == UP || k == DOWN ? px : py), e = R * 0.42f;
             float d1 = -fw - e * 0.6f, d2 = (s * 1.732f + fw - e * 1.1f) * 0.5f;
             txt = cover(d1 > d2 ? d1 : d2);
+        }
+        if (gear) {                             /* eight teeth round a ring */
+            float l = hypotf(px, py), t8 = atan2f(py, px) * (4.0f / 3.14159265f), side, body, tooth;
+            t8 = (t8 - roundf(t8)) * (3.14159265f / 4.0f);                 /* the angle from the nearest tooth's middle */
+            side = fabsf(l * sinf(t8)) - (R * 0.135f - (l - R * 0.42f) * 0.22f);      /* they narrow outwards */
+            tooth = l - R * 0.62f; if (side > tooth) tooth = side;
+            if (R * 0.30f - l > tooth) tooth = R * 0.30f - l;
+            body = l - R * 0.46f; if (R * 0.21f - l > body) body = R * 0.21f - l;
+            txt = cover(body < tooth ? body : tooth);
         }
         a = in * base; p[0] = cr * dark * a; p[1] = cg * dark * a; p[2] = cb * dark * a;
         edge *= 0.65f;
@@ -479,11 +506,13 @@ int port_touch_layers(VkrLayer *out, int max, int w, int h)     /* on the render
     static int opacity;
     static uint32_t made[N][2];
     int i, n = 0;
-    if (w <= 0 || h <= 0 || (!s_edit && (s_force == 0 || g_cs_settings.touch == 2))) return 0;
+    int alone;
+    if (w <= 0 || h <= 0 || (!s_edit && s_force == 0)) return 0;
     pthread_mutex_lock(&s_mx);
     place(w, h);
     if (opacity != g_cs_settings.touch_opacity) { opacity = g_cs_settings.touch_opacity; for (i = 0; i < N; i++) pic[i][0].size = pic[i][1].size = 0; }
-    for (i = 0; s_show > 0 && i < N && n < max; i++) {
+    alone = gear_alone();
+    for (i = alone ? MENU : 0; (alone || s_edit || (s_show > 0 && g_cs_settings.touch != 2)) && i < (alone ? MENU + 1 : N) && n < max; i++) {
         int on = s_edit ? i == s_echo && i != KNOB : i == KNOB ? s_kx != 0 || s_ky != 0 : s_down >> i & 1, size = (int)(s_r[i] * 2);
         float x = i == STICK ? s_bx : i == KNOB ? s_bx + s_kx * s_r[STICK] * 0.7f : s_x[i], y = i == STICK ? s_by : i == KNOB ? s_by + s_ky * s_r[STICK] * 0.7f : s_y[i];
         if (!there(i) || size < 8) continue;

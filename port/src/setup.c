@@ -148,7 +148,7 @@ static const char *work(void)                   /* NULL, or why not */
     if (s_tex && !texpack_installed(base)) {
         char beside[1100]; const char *s;
         snprintf(beside, sizeof beside, "%s", img ? img : "./x"); *strrchr(beside, '/') = 0;
-        s = texpack_install(base, beside, say, 0.30, 0.95);
+        s = texpack_install(base, beside, base, say, 0.30, 0.95);
         if (s) snprintf(s_extra, sizeof s_extra, "%s The game itself is installed.", s);
     }
     say(0.96, "Adding the shortcuts");

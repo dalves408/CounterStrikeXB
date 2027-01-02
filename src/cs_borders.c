@@ -10,6 +10,7 @@
 #include <string.h>
 #include "cs_options.h"
 #include "cs_borders.h"
+#include "cs_lang.h"
 #ifndef _WIN32
 #include <SDL3/SDL.h>
 #endif
@@ -178,7 +179,7 @@ int cs_borders_add(const char *file, const unsigned char *data, size_t n, char *
     if (f && fclose(f)) ok = 0;
     if (!ok) { snprintf(said, said_n, "The picture could not be saved."); return 0; }
     cs_borders_scan();
-    for (k = 1; o && k < o->n; k++) if (!_stricmp(o->choice[k].ini, name)) { snprintf(said, said_n, "\"%s\" is your border now.", name); return o->choice[k].value; }
+    for (k = 1; o && k < o->n; k++) if (!_stricmp(o->choice[k].ini, name)) { snprintf(said, said_n, cs_tr("\"%s\" is your border now."), name); return o->choice[k].value; }
     snprintf(said, said_n, "The picture could not be added.");
     return 0;
 }

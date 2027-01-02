@@ -1,17 +1,42 @@
-/* texpack.c - the hi-res texture pack for Setup on Linux: its parts beside the AppImage, or downloaded with the system's
+/* texpack.c - the hi-res texture pack, for Setup on Linux and for RecompLauncher's setup step on both systems
+ * (--fetch-hd-textures; on Windows in cs_import.exe): its parts from a folder of the player's, or downloaded with the system's
  * curl (what came stays, so a broken download goes on where it was), each checked against its pinned SHA-256, unpacked
  * and moved into place as texture_pack. The parts are 7z archives of solid LZMA2 blocks (scripts/build_texture_payload.py);
  * a block is decoded as a stream straight into its files. LZMA SDK: third_party/lzma (public domain). From the Halo 2
  * recompilation's installer. */
 #include <stdio.h>
 #include <errno.h>
-#include <signal.h>
-#include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <direct.h>
+#include <io.h>
+#define mkdir(p, mode) _mkdir(p)
+#define unlink _unlink
+#define fseeko _fseeki64
+#define off_t long long
+#define usleep(us) Sleep((us) / 1000)
+typedef struct _stati64 Stat;
+#define stat_of _stati64
+static int move(const char *a, const char *b)   /* a virus scanner may hold a file that was just written */
+{
+    int i;
+    for (i = 0; i < 20; i++) { if (MoveFileExA(a, b, 0)) return 0; Sleep(250); }
+    return 1;
+}
+#else
+#include <signal.h>
+#include <spawn.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
+typedef struct stat Stat;
+#define stat_of stat
+#define move rename
+extern char **environ;
+#endif
 #include "7z.h"
 #include "7zAlloc.h"
 #include "7zCrc.h"
@@ -21,8 +46,7 @@
 #include "setup.h"
 #include "texture_parts.h"
 
-extern char **environ;
-extern int port_rmtree(const char *p);             /* windows.h is not here: its names and the SDK's are the same */
+extern int port_rmtree(const char *p);
 #define PARTS ((int)(sizeof TEXTURE_PART / sizeof *TEXTURE_PART))
 #define IN_BUF (1 << 20)
 #define OUT_BUF (4 << 20)
@@ -137,7 +161,7 @@ static int unpack(const char *arc, const char *dest)
 }
 
 /* ---- the parts ---- */
-static unsigned long long size_of(const char *p) { struct stat s; return stat(p, &s) ? 0 : (unsigned long long)s.st_size; }
+static unsigned long long size_of(const char *p) { Stat s; return stat_of(p, &s) ? 0 : (unsigned long long)s.st_size; }
 static int right(const char *p, int i)
 {
     static unsigned char b[1 << 20];
@@ -147,10 +171,33 @@ static int right(const char *p, int i)
     fclose(f); sha_hex(&sha, hex);
     return !strcmp(hex, TEXTURE_PART[i].sha256);
 }
+#ifdef _WIN32
+static int fetch(int i, const char *to)         /* curl.exe is part of Windows 10 and 11 */
+{
+    char exe[MAX_PATH], line[1600];
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD code = 1;
+    unsigned long long base = s_got;
+    UINT n = GetSystemDirectoryA(exe, sizeof exe - 16);
+    if (!n || n >= sizeof exe - 16) return 0;
+    strcat(exe, "\\curl.exe");
+    snprintf(line, sizeof line, "curl -q -fL -C - --connect-timeout 30 --speed-limit 1000 --speed-time 60 --retry 5 --retry-delay 3 -s -S -o \"%s\" \"%s%s\"", to, TEXTURE_URL, TEXTURE_PART[i].name);
+    if (!CreateProcessA(exe, line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) { s_err = "The texture pack needs Windows' own curl.exe to be downloaded."; return 0; }
+    CloseHandle(pi.hThread);
+    while (WaitForSingleObject(pi.hProcess, 300) == WAIT_TIMEOUT) { s_got = base + size_of(to); tick("Downloading the hi-res textures"); }
+    GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess);
+    s_got = base;
+    if (code) { s_err = "The hi-res textures could not be downloaded. What has come is kept: the next try goes on from there."; return 0; }
+    return 1;
+}
+static unsigned long long room(const char *dir) { ULARGE_INTEGER f; return GetDiskFreeSpaceExA(dir, &f, NULL, NULL) ? f.QuadPart : ~0ull; }
+#else
+static unsigned long long room(const char *dir) { struct statvfs v; return statvfs(dir, &v) ? ~0ull : (unsigned long long)v.f_bavail * v.f_frsize; }
 static int fetch(int i, const char *to)
 {
     char url[600];
-    char *v[] = { "curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "3", "-s", "-S", "-o", (char *)to, url, NULL };
+    char *v[] = { "curl", "-q", "-fL", "-C", "-", "--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "--retry", "5", "--retry-delay", "3", "-s", "-S", "-o", (char *)to, url, NULL };
     pid_t pid;
     int st;
     unsigned long long base = s_got;
@@ -161,9 +208,10 @@ static int fetch(int i, const char *to)
         s_got = base + size_of(to); tick("Downloading the hi-res textures"); usleep(300000);
     }
     s_got = base;
-    if (!WIFEXITED(st) || WEXITSTATUS(st)) { s_err = "The hi-res textures could not be downloaded. What has come is kept: start Setup again to go on."; return 0; }
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { s_err = "The hi-res textures could not be downloaded. What has come is kept: the next try goes on from there."; return 0; }
     return 1;
 }
+#endif
 
 int texpack_installed(const char *base)
 {
@@ -173,27 +221,42 @@ int texpack_installed(const char *base)
     return !strncmp(h, TEXTURE_MANIFEST, 64);
 }
 
-/* base: where game_files is; beside: a folder that may hold the parts already. NULL, or why not. */
-const char *texpack_install(const char *base, const char *beside, setup_say say, double lo, double hi)
+/* base: where texture_pack goes; beside: a folder that may hold the parts already; down: where downloads are kept until they
+ * are unpacked. NULL, or why not. */
+const char *texpack_install(const char *base, const char *beside, const char *down, setup_say say, double lo, double hi)
 {
     char part[PARTS][1300], own[PARTS], stage[1200], p[1400], q[1400];
+    unsigned long long need = TEXTURE_UNPACKED + (100ull << 20), have;
     int i;
     FILE *f;
     s_err = NULL; s_say = say; s_lo = lo; s_hi = lo + (hi - lo) * 0.6; s_of = TEXTURE_BYTES; s_got = 0;
     snprintf(stage, sizeof stage, "%s/texture_pack.stage", base);
     port_rmtree(stage);
+    mkdir(down, 0755);
+    for (i = 0; i < PARTS; i++) {
+        snprintf(p, sizeof p, "%s/%s", beside, TEXTURE_PART[i].name);
+        if (size_of(p) == TEXTURE_PART[i].bytes) continue;
+        snprintf(p, sizeof p, "%s/%s", down, TEXTURE_PART[i].name);
+        have = size_of(p);
+        if (have < TEXTURE_PART[i].bytes) need += TEXTURE_PART[i].bytes - have;
+    }
+    if (room(base) < need) {
+        static char msg[160];
+        snprintf(msg, sizeof msg, "There is not enough room for the hi-res textures: %.1f GB must be free while they are put in.", (double)need / 1e9);
+        return msg;
+    }
     for (i = 0; i < PARTS; i++) {
         snprintf(part[i], sizeof part[i], "%s/%s", beside, TEXTURE_PART[i].name); own[i] = 0;
         tick("Checking the hi-res textures");
         if (!right(part[i], i)) {
-            snprintf(part[i], sizeof part[i], "%s/%s", base, TEXTURE_PART[i].name); own[i] = 1;
+            snprintf(part[i], sizeof part[i], "%s/%s", down, TEXTURE_PART[i].name); own[i] = 1;
             if (size_of(part[i]) > TEXTURE_PART[i].bytes) unlink(part[i]);
             if (!right(part[i], i)) {
                 if (size_of(part[i]) == TEXTURE_PART[i].bytes) unlink(part[i]);
                 if (setup_stopped()) return "Stopped.";
                 if (!fetch(i, part[i])) return s_err;
                 tick("Checking the hi-res textures");
-                if (!right(part[i], i)) { unlink(part[i]); return setup_stopped() ? "Stopped." : "A part of the texture pack is not as it should be. Start Setup again."; }
+                if (!right(part[i], i)) { unlink(part[i]); return setup_stopped() ? "Stopped." : "A part of the texture pack is not as it should be. Try again."; }
             }
         }
         s_got += TEXTURE_PART[i].bytes;
@@ -208,7 +271,7 @@ const char *texpack_install(const char *base, const char *beside, setup_say say,
     if (!(f = (fopen)(p, "w")) || fputs(TEXTURE_MANIFEST, f) < 0 || fclose(f)) { port_rmtree(stage); return "The texture pack could not be written."; }
     snprintf(p, sizeof p, "%s/texture_pack", base); port_rmtree(p);
     snprintf(q, sizeof q, "%s/texture_pack", stage);
-    if (rename(q, p)) { port_rmtree(stage); return "The texture pack could not be put in place."; }
+    if (move(q, p)) { port_rmtree(stage); return "The texture pack could not be put in place."; }
     port_rmtree(stage);
     return NULL;
 }

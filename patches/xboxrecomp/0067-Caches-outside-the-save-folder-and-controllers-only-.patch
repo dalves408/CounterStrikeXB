@@ -1,0 +1,154 @@
+From 901a9bb49622db97f839b6ae19910669db0049dc Mon Sep 17 00:00:00 2001
+From: CounterStrikeXB2 <cs2@local>
+Date: Wed, 11 Nov 2026 06:00:00 -0800
+Subject: [PATCH] Caches outside the save folder, and controllers only for the
+ program in front
+
+---
+ src/input/sdl3_pads.c    | 10 ++++++++--
+ src/input/sdl3_pads.h    |  2 ++
+ src/kernel/kernel_path.c | 27 ++++++++++++++++++++++++---
+ 3 files changed, 34 insertions(+), 5 deletions(-)
+
+diff --git a/src/input/sdl3_pads.c b/src/input/sdl3_pads.c
+index 9a77db7..ac620e7 100644
+--- a/src/input/sdl3_pads.c
++++ b/src/input/sdl3_pads.c
+@@ -182,6 +182,8 @@ static void read_pad(Pad *p, XINPUT_STATE *out)
+     out->Gamepad.sThumbRY = clamp_neg(p_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY));
+ }
+ 
++int  (*xbox_pad_in_front)(void);        /* the title's: 0 while another program is in front; no hook: always played */
++static int in_front(void) { return !xbox_pad_in_front || xbox_pad_in_front(); }
+ int  (*xbox_pad_motion_wanted)(void);
+ void (*xbox_pad_motion)(const float gyro[3], const float accel[3], float dt);
+ volatile int xbox_rumble_off;
+@@ -189,7 +191,7 @@ volatile int xbox_rumble_off;
+ /* The first controller's sensors, while they are wanted. */
+ static void motion(Pad *p)
+ {
+-    int want = p->port == 0 && xbox_pad_motion && xbox_pad_motion_wanted && xbox_pad_motion_wanted();
++    int want = p->port == 0 && xbox_pad_motion && xbox_pad_motion_wanted && xbox_pad_motion_wanted() && in_front();
+     float g[3], a[3] = { 0, 0, 0 };
+     Uint64 now;
+     if (p->motion < 0 || (!want && !p->motion)) return;
+@@ -322,7 +324,7 @@ static DWORD WINAPI sdl_thread(LPVOID unused)
+     DWORD last_scan = 0;
+     int v;
+     (void)unused;
+-    p_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   /* the game's window is not SDL's */
++    p_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   /* the game's window is not SDL's: xbox_pad_in_front decides */
+     p_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
+     if (!p_Init(SDL_INIT_GAMEPAD)) {
+         fprintf(stderr, "  [INPUT] SDL3 could not start (%s): no controllers\n", p_GetError());
+@@ -395,6 +397,10 @@ int sdl3pads_get(DWORD port, XINPUT_STATE *out)
+         EnterCriticalSection(&s_lock);
+         if ((p = pad_on(port)) != NULL) { *out = p->st; ok = 1; }
+         LeaveCriticalSection(&s_lock);
++        if (ok && !in_front()) {                     /* connected, and nothing held */
++            memset(&out->Gamepad, 0, sizeof out->Gamepad);
++            out->dwPacketNumber ^= 0x80000000u;
++        }
+     }
+     if (!port && xbox_pad_touch) {
+         static volatile LONG reads;
+diff --git a/src/input/sdl3_pads.h b/src/input/sdl3_pads.h
+index 16fce37..920cd51 100644
+--- a/src/input/sdl3_pads.h
++++ b/src/input/sdl3_pads.h
+@@ -27,6 +27,8 @@ int sdl3pads_rumble(DWORD port, WORD lo, WORD hi);
+ /* A program with controls on its screen (Android): adds what they hold to the first controller's state, for every read of
+  * it; there: a real controller has this port. 1: the port counts as taken. */
+ extern int (*xbox_pad_touch)(XINPUT_GAMEPAD *g, int there);
++/* 0 while the player has another program in front: the controllers stay connected with nothing held. Unset: always 1. */
++extern int (*xbox_pad_in_front)(void);
+ /* The first controller's motion sensors, for gyro aiming: they run while xbox_pad_motion_wanted says so. gyro: radians a
+  * second; accel: metres a second squared; dt: seconds since the reading before; in SDL's axes (x right, y up, z to the
+  * player). On this module's own thread. */
+diff --git a/src/kernel/kernel_path.c b/src/kernel/kernel_path.c
+index bef9c6c..16a40ee 100644
+--- a/src/kernel/kernel_path.c
++++ b/src/kernel/kernel_path.c
+@@ -142,6 +142,9 @@ static int s_user_in_game[2];
+ 
+ /* The root a to_save 2 rule maps under. By the whole name: TitleCache
+  * starts with the same letter as TDATA and must not follow its saves. */
++#define CACHE_RULE(r)                                                       \
++    ((r)->sub_posix && (strcmp((r)->sub_posix, "/Cache") == 0 ||            \
++                        strcmp((r)->sub_posix, "/TitleCache") == 0))
+ #define USER_RULE_DIR(r)                                                    \
+     ((strcmp((r)->sub_posix, "/UDATA") == 0 && s_user_in_game[0]) ||        \
+      (strcmp((r)->sub_posix, "/TDATA") == 0 && s_user_in_game[1])           \
+@@ -383,6 +386,7 @@ int xbox_path_tree(const char *xbox_path)
+ 
+ static WCHAR s_game_dir[MAX_PATH];
+ static WCHAR s_save_dir[MAX_PATH];
++static WCHAR s_cache_dir[MAX_PATH];  /* RECOMP_CACHE_DIR: the root of Cache and TitleCache, so save backups leave them out; empty: with the saves */
+ static WCHAR s_user_dir[MAX_PATH];   /* UDATA/TDATA/TitleCache root: s_save_dir or RECOMP_SAVE_DIR */
+ static BOOL  s_initialized = FALSE;
+ 
+@@ -459,8 +463,19 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
+                                        L"SystemData" };
+         WCHAR image[MAX_PATH];
+         WCHAR dir[MAX_PATH];
++        const char *cv = getenv("RECOMP_CACHE_DIR");
++        s_cache_dir[0] = 0;
++        if (cv && cv[0] && MultiByteToWideChar(CP_UTF8, 0, cv, -1, image, MAX_PATH)
++            && GetFullPathNameW(image, MAX_PATH - 96, s_cache_dir, NULL) >= MAX_PATH - 96)
++            s_cache_dir[0] = 0;
+         SHCreateDirectoryExW(NULL, s_save_dir, NULL);
++        if (s_cache_dir[0]) SHCreateDirectoryExW(NULL, s_cache_dir, NULL);
+         for (int i = 0; i < (int)(sizeof(subs) / sizeof(subs[0])); i++) {
++            if (i == 2 && s_cache_dir[0]) {
++                swprintf_s(dir, MAX_PATH, L"%s\\%s", s_cache_dir, subs[i]);
++                SHCreateDirectoryExW(NULL, dir, NULL);
++                continue;
++            }
+             swprintf_s(dir, MAX_PATH, L"%s\\%s", s_save_dir, subs[i]);
+             SHCreateDirectoryExW(NULL, dir, NULL);
+         }
+@@ -565,7 +580,8 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
+         skip = rule_match(xbox_path, &s_rules[i]);
+         if (skip) {
+             remainder = xbox_path + skip;
+-            base_dir  = s_rules[i].to_save == 2 ? USER_RULE_DIR(&s_rules[i])
++            base_dir  = s_cache_dir[0] && CACHE_RULE(&s_rules[i]) ? s_cache_dir
++                      : s_rules[i].to_save == 2 ? USER_RULE_DIR(&s_rules[i])
+                       : s_rules[i].to_save     ? s_save_dir : s_game_dir;
+             sub_dir   = s_rules[i].sub_win;
+             goto translate;
+@@ -634,6 +650,7 @@ translate:
+ 
+ static char s_game_dir[MAX_PATH];
+ static char s_save_dir[MAX_PATH];
++static char s_cache_dir[MAX_PATH];  /* RECOMP_CACHE_DIR: the root of Cache and TitleCache, so save backups leave them out; empty: with the saves */
+ static char s_user_dir[MAX_PATH];   /* UDATA/TDATA/TitleCache root: s_save_dir or RECOMP_SAVE_DIR */
+ static BOOL s_initialized = FALSE;
+ 
+@@ -751,9 +768,12 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
+                                       "SystemData" };
+         char path[MAX_PATH];
+ 
++        const char *cv = getenv("RECOMP_CACHE_DIR");
++        snprintf(s_cache_dir, sizeof(s_cache_dir), "%s", cv ? cv : "");
++        strip_trailing_slash(s_cache_dir);
+         mkdir_p(s_save_dir);
+         for (int i = 0; i < (int)(sizeof(subs) / sizeof(subs[0])); i++) {
+-            snprintf(path, sizeof(path), "%s/%s", s_save_dir, subs[i]);
++            snprintf(path, sizeof(path), "%s/%s", i == 2 && s_cache_dir[0] ? s_cache_dir : s_save_dir, subs[i]);
+             mkdir_p(path);
+         }
+         xbox_vdisk_init(s_save_dir);
+@@ -825,7 +845,8 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
+         skip = rule_match(xbox_path, &s_rules[i]);
+         if (skip) {
+             remainder = xbox_path + skip;
+-            base_dir  = s_rules[i].to_save == 2 ? USER_RULE_DIR(&s_rules[i])
++            base_dir  = s_cache_dir[0] && CACHE_RULE(&s_rules[i]) ? s_cache_dir
++                      : s_rules[i].to_save == 2 ? USER_RULE_DIR(&s_rules[i])
+                       : s_rules[i].to_save     ? s_save_dir : s_game_dir;
+             sub_dir   = s_rules[i].sub_posix;
+             goto translate;
+-- 
+2.56.1.windows.1
+

@@ -8,6 +8,7 @@
 #include "kernel.h"
 #include "cs_settings.h"
 #include "identity.h"
+#include "cs_lang.h"
 
 #define SECTORS 11                          /* 9 machine account, 10, 11 directory, 12-19 accounts */
 #define wipe(p, n) SecureZeroMemory((p), (n))
@@ -242,7 +243,7 @@ int id_add(Identity *d, SDL_IOStream *f, char *why, size_t n)
         }
         memcpy(d->eeprom, e, 256); wipe(e, 256);
         d->has_eeprom = d->changed = 1; serial(d); try_bios(d);
-        snprintf(why, n, "Console: serial number ending %s.", d->serial);
+        snprintf(why, n, cs_tr("Console: serial number ending %s."), d->serial);
         return 1;
     }
     if (size == 512) {
@@ -288,7 +289,7 @@ int id_add(Identity *d, SDL_IOStream *f, char *why, size_t n)
         snprintf(d->tags, sizeof d->tags, "%s", tags);
         d->accounts = ID_ACC_NEW; d->changed = 1;
         if (d->key == ID_KEY_GIVEN && signed_by(d) == 1) d->key = ID_KEY_PROVED;
-        snprintf(why, n, tags[0] ? "Accounts: %s." : "The console's machine account; no players on it.", tags);
+        snprintf(why, n, cs_tr(tags[0] ? "Accounts: %s." : "The console's machine account; no players on it."), tags);
         return 1;
     }
 unknown:
@@ -336,11 +337,8 @@ void id_load(Identity *d)
         fclose(f);
         if (d->has_eeprom) serial(d);
     }
-    if (settings_ini(p, sizeof p)) {
-        GetPrivateProfileStringA("insignia", "hdd_key", "", t, sizeof t, p);
-        if (t[0] && hex_digits(t, d->hd)) d->key = ID_KEY_GIVEN;
-        wipe(t, sizeof t);
-    }
+    if (cs_hdd_key_get(t, sizeof t) && hex_digits(t, d->hd)) d->key = ID_KEY_GIVEN;
+    wipe(t, sizeof t);
     if (cs_settings_path("drive_config.bin", p, sizeof p, 0) && (f = fopen(p, "rb"))) {
         if (fread(cfg, 1, sizeof cfg, f) == sizeof cfg) {
             memcpy(d->sector, cfg + 512, sizeof d->sector);
@@ -398,13 +396,12 @@ static int put_accounts(const uint8_t *s)
 }
 int id_save(Identity *d, char *why, size_t n)
 {
-    char ini[MAX_PATH], hex[33];
+    char hex[33];
     int i, ok;
     if (!id_ready(d, why, n)) return 0;
     for (i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02X", d->hd[i]);
-    ok = put("eeprom.bin", d->eeprom, 256) && settings_ini(ini, sizeof ini) && WritePrivateProfileStringA("insignia", "hdd_key", hex, ini);
+    ok = put("eeprom.bin", d->eeprom, 256) && cs_hdd_key_put(hex);
     wipe(hex, sizeof hex);
-    if (ok) chmod(ini, 0600);
     if (ok && d->has_lan) ok = put("lankey.bin", d->lan, 16);
     if (ok && d->accounts == ID_ACC_NEW) ok = put_accounts(d->sector[0]);
     if (!ok) { snprintf(why, n, "It could not be saved. Is the drive full?"); return 0; }
@@ -418,7 +415,7 @@ int id_remove(void)
     char p[MAX_PATH];
     int i, ok = 1;
     for (i = 0; i < 2; i++) if (cs_settings_path(F[i], p, sizeof p, 0) && unlink(p) && errno != ENOENT) ok = 0;
-    if (settings_ini(p, sizeof p) && !access(p, F_OK) && !WritePrivateProfileStringA("insignia", "hdd_key", NULL, p)) ok = 0;
+    if (!cs_hdd_key_put(NULL)) ok = 0;
     return put_accounts(NULL) && ok;
 }
 void id_clear(Identity *d)

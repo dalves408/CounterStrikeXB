@@ -9,6 +9,7 @@
 #include "cs_launch.h"
 #include "cs_page.h"
 #include "cs_ui.h"
+#include "cs_lang.h"
 #include "identity.h"
 
 enum { MAIN, TYPE, WAIT, DONE };
@@ -91,7 +92,7 @@ static void draw(CsPage *p, HDC dc, int w, int h)
     if (s_page == MAIN) {
         W(body, CSUI_TEXT, 98, 100, "Insignia, the Xbox Live of today, knows you by your own Xbox. Choose the files you saved from it, together or one by one: "
                                     "eeprom.bin, and hddinfo.txt or the console's BIOS and MCPX boot ROM. A copy of its drive brings the accounts on it too.");
-        if (s_id.has_eeprom) snprintf(t, sizeof t, "Serial number ending %s", s_id.serial); else strcpy(t, "Not here yet");
+        if (s_id.has_eeprom) snprintf(t, sizeof t, T("Serial number ending %s"), s_id.serial); else strcpy(t, "Not here yet");
         line(dc, ox, oy, 204, "Console", t, s_id.has_eeprom);
         line(dc, ox, oy, 252, "Hard-drive key", s_id.no_match && !s_id.key ? "That BIOS and boot ROM do not open this EEPROM" : s_id.key == ID_KEY_PROVED ? "Here, and checked" : s_id.key ? "Here (a BIOS or a drive would check it)"
              : s_id.bios || s_id.has_mcpx ? (s_id.has_mcpx ? s_id.bios ? "Waiting for the EEPROM" : "The boot ROM is here; the BIOS is missing" : "The BIOS is here; the boot ROM is missing") : "Not here yet", s_id.key);
@@ -109,7 +110,7 @@ static void draw(CsPage *p, HDC dc, int w, int h)
         keys();
         thing(SEND, 490, 572, 180, 42, "Recover"); thing(CANCEL, 290, 572, 180, 42, "Cancel");
     } else {
-        if (s_page == WAIT) { snprintf(t, sizeof t, "Signing your console in to Insignia and fetching the account. This takes up to two minutes. (%d)", s_secs); W(head, CSUI_WHITE, 200, 120, t); }
+        if (s_page == WAIT) { snprintf(t, sizeof t, T("Signing your console in to Insignia and fetching the account. This takes up to two minutes. (%d)"), s_secs); W(head, CSUI_WHITE, 200, 120, t); }
         else thing(AGAIN, 360, 360, 240, 42, "Restart the game");
     }
     if (s_note[0]) W(value, CSUI_TEXT, s_page == MAIN ? 418 : 244, 66, s_note);
@@ -156,7 +157,7 @@ static void press(CsPage *p, int id)
         else snprintf(s_note, sizeof s_note, s_id.tags[0] ? "Saved. Start the game, choose Xbox Live and sign in." : "Saved. Now the account: start the game, press F1, Xbox Live, Recover an account.");
         break;
     case REMOVE:
-        if (!arm) { s_arm = 1; snprintf(s_note, sizeof s_note, "This removes the console's identity and the accounts from this device%s. Your own files stay.", s_game ? ", and restarts the game" : ""); break; }
+        if (!arm) { s_arm = 1; snprintf(s_note, sizeof s_note, "%s", s_game ? "This removes the console's identity and the accounts from this device, and restarts the game. Your own files stay." : "This removes the console's identity and the accounts from this device. Your own files stay."); break; }
         if (!id_remove()) { snprintf(s_note, sizeof s_note, "It could not be removed."); break; }
         id_load(&s_id);
         if (s_game) again(); else snprintf(s_note, sizeof s_note, "Removed.");

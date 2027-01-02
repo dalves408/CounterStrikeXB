@@ -35,6 +35,17 @@ static xbox_FramebufferPresenterFn s_presenter;
 static xbox_FramebufferKeyFilterFn s_filter;
 
 int  port_window_is_full(void) { return s_full; }
+/* Does the player have this window in front? 1 until it has been once: with no window manager nothing ever is. Android
+ * sends a controller only to the program in front. */
+static atomic_int s_front;                          /* 0 not yet, 1 in front, -1 was */
+int  port_window_in_front(void)
+{
+#ifdef __ANDROID__
+    return 1;
+#else
+    return s_front >= 0;
+#endif
+}
 int  port_window_hz(void) { return s_hz; }
 void port_window_fullscreen(int on);
 void port_window_request(int w, int h, const char *title);
@@ -131,7 +142,11 @@ void port_window_pausing(void)
     if (i < 100) pthread_mutex_unlock(&s_pm);
 }
 void port_window_fresh(void) { s_epoch++; s_bg = 0; port_window_wake(); }
-static void gate(void) { while (s_bg && !cs_launch_net_match()) usleep(20000); }
+/* The app starts itself again for every map: that puts this one in the background while its game still has to end, and
+ * held here it never did (a black screen for good). */
+static atomic_int s_leaving;
+void port_window_leaving(void) { s_leaving = 1; }
+static void gate(void) { while (s_bg && !s_leaving && !cs_launch_net_match()) usleep(20000); }
 int vkr_window_hold(void)
 {
     if (s_bg) return 0;
@@ -420,6 +435,7 @@ int port_window_main(int (*guest)(void))
             if (want != SDL_GetWindowRelativeMouseMode(s_win)) SDL_SetWindowRelativeMouseMode(s_win, want);
         }
         port_ui_size(w, h, !(SDL_GetWindowFlags(s_win) & SDL_WINDOW_MINIMIZED));
+        s_front = SDL_GetWindowFlags(s_win) & SDL_WINDOW_INPUT_FOCUS ? 1 : s_front ? -1 : 0;
 #ifdef __ANDROID__
         if (tick % 25 == 0) port_gyro_tick(!s_bg);
 #endif

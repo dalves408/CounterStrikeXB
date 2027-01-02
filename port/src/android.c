@@ -83,6 +83,7 @@ void port_android_quit(void) { activity("quit", 0, 0, NULL); SDL_Delay(300); }
  * What the next one has to know travels in a file in the app's private folder, not in the start itself: any app may
  * start this one. */
 static void again_path(char *p, size_t n) { snprintf(p, n, "%s/again.txt", s_int); }
+void port_window_leaving(void);
 int port_android_again(char *const *argv, int argc)
 {
     char p[1100];
@@ -95,7 +96,9 @@ int port_android_again(char *const *argv, int argc)
         if ((!strncmp(environ[i], "CS_", 3) || !strncmp(environ[i], "RECOMP_", 7) || !strncmp(environ[i], "VKR_", 4)) && strncmp(environ[i], "RECOMP_XBOX_", 12) && !strchr(environ[i], '\n'))
             fprintf(f, "%s\n", environ[i]);
     fclose(f);
+    if (!getenv("CS_AGAIN_HELD")) port_window_leaving();    /* tests: held in the background as before, which RestartActivity ends */
     activity("again", 0, 0, NULL);
+    if (getenv("CS_AGAIN_WAIT")) SDL_Delay(1500);           /* tests: the background is there before the game has ended */
     return 1;
 }
 int port_android_game(char *const *argv, int argc, int rd, int wr, int share, int *st) { (void)argv; (void)argc; (void)rd; (void)wr; (void)share; (void)st; return 0; }
@@ -271,7 +274,8 @@ static void boot(void)
         snprintf(p, sizeof p, "%s/releasemap.txt", s_ext);
         if ((r = (fopen)(p, "r"))) {
             k = fread(c, 1, sizeof c, r); fclose(r);
-            snprintf(p, sizeof p, "%s/CounterStrikeXB/SaveData/Cache/releasemap.txt", s_ext);
+            snprintf(p, sizeof p, "%s/CounterStrikeXB/cache/Cache", s_ext);      /* or where it is moved from (cs_settings.c) */
+            snprintf(p, sizeof p, "%s/CounterStrikeXB/%s/Cache/releasemap.txt", s_ext, access(p, F_OK) ? "SaveData" : "cache");
             if ((w = (fopen)(p, "w"))) { fwrite(c, 1, k, w); fclose(w); }
         }
     }

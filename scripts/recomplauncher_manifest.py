@@ -3,7 +3,8 @@ AppImage has the same file at its root (port/linux/build_appimage.sh, --json-onl
 
     python scripts/recomplauncher_manifest.py --version 1.0.0 [--build build_release/RelWithDebInfo] [--out installer/Output]
 
-writes CounterStrike-v<version>-Windows-x64.zip (game, importer, settings program, recomplauncher.json) and its .sha256. Level 3 of the RecompLauncher guide (https://recomplauncher.com/sdk):
+The same text is kept as recomplauncher.json at the top of the repository (--write makes it, --check says whether it is up
+to date). Without either, the script writes CounterStrike-v<version>-Windows-x64.zip (game, importer, settings program, recomplauncher.json) and its .sha256. Level 3 of the RecompLauncher guide (https://recomplauncher.com/sdk):
 prepare (headless cs_import --prepare) and game.dumps (Redump). The Inno Setup installer stays the choice for players
 who do not use the launcher.
 
@@ -65,6 +66,11 @@ def manifest():
             'args': ['--prepare', '--game={input:game}', '--out=' + GAME],
             'done': [GAME + '/default.xbe'],
             'keeps_copy': True,
+            'options': [{
+                'id': 'hd_textures', 'label': 'Hi-res textures',
+                'note': '2.9 GB to download, 6.3 GB on the drive (9.3 GB while they are put in). F1 in the game turns them off and on.',
+                'default': False, 'args': ['--fetch-hd-textures'],
+            }],
             'label': 'Game files from your disc, with the title update',
         },
         'config': [{
@@ -105,15 +111,28 @@ def manifest():
 def main():
     here = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--version', required=True, help='release version, e.g. 1.0.0')
+    parser.add_argument('--version', help='release version, e.g. 1.0.0')
     parser.add_argument('--build', type=Path, default=here / 'build_release' / 'RelWithDebInfo')
     parser.add_argument('--out', type=Path, default=here / 'installer' / 'Output')
     parser.add_argument('--json-only', action='store_true', help='print recomplauncher.json and exit')
+    parser.add_argument('--write', action='store_true', help='write recomplauncher.json at the top of the repository and exit')
+    parser.add_argument('--check', action='store_true', help='fail when that file is not up to date')
     args = parser.parse_args()
     text = json.dumps(manifest(), indent=2) + '\n'
+    kept = here / 'recomplauncher.json'
+    if args.write:
+        kept.write_text(text, encoding='utf-8', newline='\n')
+        return
+    if args.check or not args.json_only:
+        if not kept.exists() or kept.read_text(encoding='utf-8') != text:
+            sys.exit('recomplauncher.json is not up to date: python scripts/recomplauncher_manifest.py --write')
+        if args.check:
+            return
     if args.json_only:
         sys.stdout.write(text)
         return
+    if not args.version:
+        parser.error('--version is needed')
     args.out.mkdir(parents=True, exist_ok=True)
     archive = args.out / f'CounterStrike-v{args.version}-Windows-x64.zip'
     with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as package:
